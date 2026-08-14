@@ -1,3 +1,5 @@
+
+
 # ScholarMind
 
 <div align="center">
@@ -55,7 +57,7 @@ For a user-friendly experience, you can launch the web application. Simply run `
 python launch_app.py
 ```
 
-Once launched, you can access the application through your web browser. Here's a preview of the home page:
+Once launched, you can access the application through your web browser at `http://127.0.0.1:8080`. Here's a preview of the home page:
 
 <div align="center">
   <img src="docs/images/home.png" alt="Web Interface Home Page" width="800">
