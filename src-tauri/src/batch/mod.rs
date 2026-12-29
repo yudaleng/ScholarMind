@@ -1012,6 +1012,7 @@ async fn execute_batch_pipeline_inner(
         let tpl_ver_c = template.version;
         let sys_prompt_c = system_prompt.clone();
         let base_url_c = config.base_url.clone();
+        let provider_preset_c = config.provider_preset.clone();
         let api_key_c = config.api_key.clone();
         let provider_id_c = config.provider_id.clone();
         let model_id_c = config.model_id.clone();
@@ -1160,12 +1161,14 @@ async fn execute_batch_pipeline_inner(
                 }
 
                 let call_req = ChatCompletionRequest {
+                    provider_preset: provider_preset_c.clone(),
                     base_url: base_url_c.clone(),
                     api_key: api_key_c.clone(),
                     model_id: model_id_c.clone(),
                     system_prompt: sys_prompt_c.clone(),
                     user_prompt: user_prompt.clone(),
                     max_tokens,
+                    include_translation,
                     timeout_secs,
                     disable_thinking,
                 };

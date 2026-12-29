@@ -290,7 +290,7 @@ function ProviderEditor({
     apiKey?: string;
     enabledModels?: string[];
     manualModels?: string[];
-  }) => {
+  }): Promise<boolean> => {
     setSaving(true);
     try {
       await saveProvider({
@@ -313,12 +313,14 @@ function ProviderEditor({
         title: "接入商配置已保存",
         variant: "success",
       });
+      return true;
     } catch (err) {
       pushToast({
         title: "保存失败",
         description: extractErrorMessage(err),
         variant: "error",
       });
+      return false;
     } finally {
       setSaving(false);
     }
@@ -346,9 +348,10 @@ function ProviderEditor({
       baseUrl.trim() !== provider.baseUrl ||
       name.trim() !== provider.name
     ) {
-      await persistProvider({
+      const ok = await persistProvider({
         apiKey: apiKeyInput.trim().length > 0 ? apiKeyInput.trim() : undefined,
       });
+      if (!ok) return;
     }
     setFetchingModels(true);
     try {
@@ -407,6 +410,17 @@ function ProviderEditor({
   };
 
   const handlePingModel = async (modelId: string) => {
+    // Save unsaved API key, Base URL, or name first so Ping tests the latest form values
+    if (
+      apiKeyInput.trim().length > 0 ||
+      baseUrl.trim() !== provider.baseUrl ||
+      name.trim() !== provider.name
+    ) {
+      const ok = await persistProvider({
+        apiKey: apiKeyInput.trim().length > 0 ? apiKeyInput.trim() : undefined,
+      });
+      if (!ok) return;
+    }
     setPingingModel(modelId);
     try {
       const res: PingResult = await api.pingProviderModel(provider.id, modelId);

@@ -128,8 +128,8 @@ export function ModelSlotsTab() {
                 </Badge>
               </div>
               <CardDescription className="mt-1">
-                针对 Qwen3 / Qwen3.5、DeepSeek-V3.1 / V3.2、GLM-4.5~5、Hunyuan-A13B 等 19+ 已知思考模型家族，请求时自动注入{" "}
-                <span className="font-mono-code">enable_thinking: false</span>，防止冗长思考链耗尽 Token 或破坏 JSON 格式。
+                针对硅基流动 / 阿里云百炼上的 Qwen3 / Qwen3.5、DeepSeek-V3.1 / V3.2、GLM-4.5~5 等思考模型自动注入{" "}
+                <span className="font-mono-code">enable_thinking: false</span>，防止冗长思考链破坏 JSON 格式；DeepSeek 官方 / OpenAI / OpenRouter 等接口会自动跳过该私有字段。
               </CardDescription>
             </div>
           </div>

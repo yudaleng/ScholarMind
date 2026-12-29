@@ -1,5 +1,6 @@
 use serde_json::{Map, Value};
 
+use crate::llm::thinking::strip_think_tags;
 use crate::models::ModelPricing;
 
 pub struct PaperInputFields<'a> {
@@ -115,7 +116,8 @@ pub struct ParsedLlmJson {
 /// 2) Strip Markdown code fences and extract substring from first `{` to last `}`.
 /// 3) Preserve raw response with a parse warning so paid model output is never lost.
 pub fn parse_three_tier_json(raw: &str) -> ParsedLlmJson {
-    let trimmed = raw.trim();
+    let cleaned = strip_think_tags(raw);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return ParsedLlmJson {
             structured: None,

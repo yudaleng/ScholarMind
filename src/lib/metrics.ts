@@ -84,7 +84,7 @@ export function formatPauseReason(reason: string | null): string {
     case "app_restarted_during_download":
       return "上次下载过程中应用退出，已安全暂停";
     case "auth_or_quota_circuit_break":
-      return "触发 401 认证失败或账户余额不足熔断，已立即暂停整队";
+      return "触发 401 认证失败或 402/账户余额不足熔断，已立即暂停整队";
     case "user_paused":
       return "任务已由用户手动暂停";
     case "user_closed_window":

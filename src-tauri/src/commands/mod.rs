@@ -261,6 +261,7 @@ pub async fn ping_provider_model(
     ping_model(
         &state.http_client,
         &provider.id,
+        &provider.preset,
         &provider.base_url,
         api_key.as_deref(),
         &model_id,

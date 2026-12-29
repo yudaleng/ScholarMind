@@ -6,8 +6,14 @@ use tokio::sync::Mutex;
 
 use crate::dedup::{extract_year, normalize_doi, normalize_pmid};
 use crate::error::{AppError, AppResult};
-use crate::llm::client::{build_endpoint_url, normalize_base_url, safe_snippet};
-use crate::llm::thinking::apply_thinking_protection;
+use crate::llm::client::{
+    build_endpoint_url, extract_choice_text, extract_error_message, is_quota_or_balance_error,
+    normalize_base_url, safe_snippet,
+};
+use crate::llm::thinking::{
+    configure_chat_payload, is_reasoning_only_model, sanitize_payload_for_400_retry,
+    strip_think_tags, LlmRequestKind,
+};
 use crate::models::{GeneratedQueryResult, PaperCandidate, PubMedSearchCountResult};
 
 pub const ESEARCH_URL: &str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi";
@@ -49,7 +55,8 @@ impl NcbiRateLimiter {
 }
 
 pub fn strip_generated_query(raw: &str) -> String {
-    let mut text = raw.trim();
+    let cleaned = strip_think_tags(raw);
+    let mut text = cleaned.trim();
     if let Some(rest) = text.strip_prefix("```") {
         let after_lang = rest
             .split_once('\n')
@@ -75,9 +82,11 @@ pub fn strip_generated_query(raw: &str) -> String {
         .join(" ")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_pubmed_query_via_llm(
     client: &reqwest::Client,
     provider_id: &str,
+    preset: &str,
     base_url: &str,
     api_key: Option<&str>,
     model_id: &str,
@@ -101,57 +110,104 @@ pub async fn generate_pubmed_query_via_llm(
             { "role": "user", "content": question }
         ]),
     );
-    payload.insert("max_tokens".into(), json!(600));
-    payload.insert("temperature".into(), json!(0.1));
-    payload.insert("stream".into(), json!(false));
 
-    let thinking_protected = apply_thinking_protection(&mut payload, model_id, disable_thinking);
+    let mut thinking_protected = configure_chat_payload(
+        &mut payload,
+        preset,
+        &normalized_base,
+        model_id,
+        disable_thinking,
+        600,
+        0.1,
+        LlmRequestKind::QueryGen,
+    );
 
-    let mut req = client
-        .post(&url)
-        .header("Accept", "application/json")
-        .json(&Value::Object(payload))
-        .timeout(Duration::from_secs(60));
-    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
-        req = req.bearer_auth(key.trim());
-    }
-
-    let response = req.send().await.map_err(|err| {
-        if err.is_timeout() {
-            AppError::Network("生成检索式超时（60s），请重试或更换响应更快的模型".into())
-        } else {
-            AppError::Network(format!("调用检索式生成模型失败：{err}"))
-        }
-    })?;
-
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|_| AppError::Network("读取检索式生成响应失败".into()))?;
+    let timeout_secs = if is_reasoning_only_model(model_id) {
+        90
+    } else {
+        60
+    };
+    let key_trimmed = api_key.map(str::trim).filter(|k| !k.is_empty());
     let masked = api_key.unwrap_or("");
 
-    if status.as_u16() == 401 || status.as_u16() == 403 {
+    let mut current_payload = payload;
+    let mut retried_clean = false;
+
+    let (status, body) = loop {
+        let mut req = client
+            .post(&url)
+            .header("Accept", "application/json")
+            .json(&Value::Object(current_payload.clone()))
+            .timeout(Duration::from_secs(timeout_secs));
+        if let Some(key) = key_trimmed {
+            req = req.bearer_auth(key);
+        }
+
+        let response = req.send().await.map_err(|err| {
+            if err.is_timeout() {
+                AppError::Network(format!(
+                    "生成检索式超时（{timeout_secs}s），请重试或更换响应更快的模型"
+                ))
+            } else {
+                AppError::Network(format!("调用检索式生成模型失败：{err}"))
+            }
+        })?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|_| AppError::Network("读取检索式生成响应失败".into()))?;
+
+        if !retried_clean {
+            if let Some((cleaned, still_protected)) =
+                sanitize_payload_for_400_retry(&current_payload, status.as_u16(), &body)
+            {
+                current_payload = cleaned;
+                thinking_protected = still_protected;
+                retried_clean = true;
+                continue;
+            }
+        }
+        break (status, body);
+    };
+
+    let status_code = status.as_u16();
+    if is_quota_or_balance_error(status_code, &body) {
+        return Err(AppError::Auth(format!(
+            "检索式生成模型账户余额不足或配额耗尽（HTTP {status_code}），请充值后重试"
+        )));
+    }
+    if status_code == 401 || status_code == 403 {
         return Err(AppError::Auth(
             "检索式生成模型 API Key 无效或无权限（HTTP 401/403）".into(),
+        ));
+    }
+    if status_code == 429 {
+        return Err(AppError::Upstream(
+            "检索式生成接口触发限流（HTTP 429），请稍后重试".into(),
         ));
     }
     if !status.is_success() {
         return Err(AppError::Upstream(format!(
             "检索式生成返回 HTTP {}：{}",
-            status.as_u16(),
-            safe_snippet(&body, masked)
+            status_code,
+            extract_error_message(status_code, &body, masked)
         )));
     }
 
     let parsed: Value = serde_json::from_str(&body)
         .map_err(|_| AppError::Upstream("模型响应无法解析为 JSON".into()))?;
 
-    let raw_content = parsed["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("");
-    let query = strip_generated_query(raw_content);
+    let (content_opt, reasoning_opt, finish_reason) = extract_choice_text(&parsed);
+    let raw_content = content_opt.unwrap_or_default();
+    let query = strip_generated_query(&raw_content);
     if query.is_empty() {
+        if reasoning_opt.is_some() && finish_reason.as_deref() == Some("length") {
+            return Err(AppError::Upstream(
+                "推理模型将输出配额耗尽于思考过程，未输出最终检索式；建议在槽位中改用 deepseek-chat 等快速模型".into(),
+            ));
+        }
         return Err(AppError::Upstream("模型未返回有效检索式文本，请重试".into()));
     }
 

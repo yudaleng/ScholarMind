@@ -173,6 +173,7 @@ pub async fn generate_pubmed_query(
     generate_pubmed_query_via_llm(
         &state.http_client,
         &provider.id,
+        &provider.preset,
         &provider.base_url,
         api_key.as_deref(),
         &slot.model_id,
