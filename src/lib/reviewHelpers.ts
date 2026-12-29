@@ -163,14 +163,75 @@ export interface ExportColumnOption {
   label: string;
   group: "base" | "screening" | "metrics" | "ai";
   defaultChecked: boolean;
+  category?: string;
+  categoryLabel?: string;
+  metricKey?: string;
 }
+
+export const FALLBACK_RECOMMENDED_METRICS: MetricDefinition[] = [
+  {
+    key: "sciif",
+    label: "SCI 影响因子 (IF)",
+    category: "international",
+    categoryLabel: "国际标准",
+    recommended: true,
+  },
+  {
+    key: "sci",
+    label: "JCR 分区",
+    category: "international",
+    categoryLabel: "国际标准",
+    recommended: true,
+  },
+  {
+    key: "sciUp",
+    label: "中科院升级版大类",
+    category: "china",
+    categoryLabel: "中国标准",
+    recommended: true,
+  },
+  {
+    key: "pku",
+    label: "北大核心",
+    category: "domestic_core",
+    categoryLabel: "国内核心",
+    recommended: true,
+  },
+  {
+    key: "ccf",
+    label: "CCF 推荐等级",
+    category: "international",
+    categoryLabel: "国际标准",
+    recommended: true,
+  },
+  {
+    key: "esi",
+    label: "ESI 学科",
+    category: "international",
+    categoryLabel: "国际标准",
+    recommended: true,
+  },
+];
 
 export function buildExportColumnOptions(
   selectedMetrics: string[],
   metricCatalog: MetricDefinition[],
   boundTemplate: TemplateDto | null,
 ): ExportColumnOption[] {
-  const labelMap = new Map(metricCatalog.map((m) => [m.key, m.label]));
+  const effectiveCatalog =
+    metricCatalog.length > 0 ? metricCatalog : FALLBACK_RECOMMENDED_METRICS;
+  const catalogMap = new Map(effectiveCatalog.map((m) => [m.key, m]));
+  const recommendedKeys = effectiveCatalog
+    .filter((m) => m.recommended)
+    .map((m) => m.key);
+  const defaultMetricSet = new Set(
+    selectedMetrics.length > 0
+      ? selectedMetrics
+      : recommendedKeys.length > 0
+        ? recommendedKeys
+        : FALLBACK_RECOMMENDED_METRICS.map((m) => m.key),
+  );
+
   const options: ExportColumnOption[] = [
     { key: "title", label: "标题（含 DOI 超链接）", group: "base", defaultChecked: true },
     { key: "authors", label: "作者", group: "base", defaultChecked: true },
@@ -179,21 +240,45 @@ export function buildExportColumnOptions(
     { key: "doi", label: "DOI", group: "base", defaultChecked: true },
     { key: "pmid", label: "PMID", group: "base", defaultChecked: true },
     { key: "abstract_text", label: "摘要", group: "base", defaultChecked: true },
-    { key: "source_type", label: "数据来源", group: "base", defaultChecked: true },
     { key: "screening_status", label: "初筛状态", group: "screening", defaultChecked: true },
     { key: "screening_note", label: "初筛备注", group: "screening", defaultChecked: true },
+    { key: "source_type", label: "数据来源", group: "screening", defaultChecked: true },
   ];
 
+  // Always expose full EasyScholar catalog so metrics group is NEVER hidden even when selectedMetrics is empty.
+  const emittedMetricKeys = new Set<string>();
   for (const key of selectedMetrics) {
+    if (emittedMetricKeys.has(key)) continue;
+    emittedMetricKeys.add(key);
+    const meta = catalogMap.get(key);
     options.push({
       key: `metric:${key}`,
-      label: labelMap.get(key) ?? key,
+      label: meta?.label ?? key,
       group: "metrics",
       defaultChecked: true,
+      category: meta?.category,
+      categoryLabel: meta?.categoryLabel,
+      metricKey: key,
+    });
+  }
+  for (const meta of effectiveCatalog) {
+    if (emittedMetricKeys.has(meta.key)) continue;
+    emittedMetricKeys.add(meta.key);
+    options.push({
+      key: `metric:${meta.key}`,
+      label: meta.label,
+      group: "metrics",
+      defaultChecked: defaultMetricSet.has(meta.key),
+      category: meta.category,
+      categoryLabel: meta.categoryLabel,
+      metricKey: meta.key,
     });
   }
 
+  // AI translation & structured analysis columns (translations default ON)
   options.push(
+    { key: "meta:title_zh", label: "标题翻译（中文）", group: "ai", defaultChecked: true },
+    { key: "meta:abstract_zh", label: "摘要翻译（中文）", group: "ai", defaultChecked: true },
     { key: "ai_status", label: "AI分析状态", group: "ai", defaultChecked: true },
     { key: "ai_raw", label: "AI原始分析", group: "ai", defaultChecked: true },
   );

@@ -18,6 +18,7 @@ const KEY_CONCURRENCY: &str = "default_concurrency";
 const KEY_TIMEOUT_SECS: &str = "default_timeout_secs";
 const KEY_DOWNLOAD_LIMIT: &str = "default_download_limit";
 const KEY_DISABLE_THINKING: &str = "disable_thinking_for_reasoning_models";
+const KEY_INCLUDE_TRANSLATION: &str = "include_translation_in_analysis";
 const KEY_THEME: &str = "theme";
 const KEY_LANGUAGE: &str = "language";
 const KEY_ONBOARDING_COMPLETED: &str = "onboarding_completed";
@@ -104,6 +105,9 @@ pub fn load_app_settings(
     if let Some(v) = get_setting::<bool>(conn, KEY_DISABLE_THINKING)? {
         settings.disable_thinking_for_reasoning_models = v;
     }
+    if let Some(v) = get_setting::<bool>(conn, KEY_INCLUDE_TRANSLATION)? {
+        settings.include_translation_in_analysis = v;
+    }
     if let Some(v) = get_setting::<String>(conn, KEY_THEME)? {
         settings.theme = v;
     }
@@ -139,6 +143,7 @@ pub struct SettingsPatch {
     pub default_timeout_secs: Option<u32>,
     pub default_download_limit: Option<u32>,
     pub disable_thinking_for_reasoning_models: Option<bool>,
+    pub include_translation_in_analysis: Option<bool>,
     pub theme: Option<String>,
     pub language: Option<String>,
     pub onboarding_completed: Option<bool>,
@@ -177,6 +182,9 @@ pub fn save_app_settings_patch(conn: &mut Connection, patch: SettingsPatch) -> A
     }
     if let Some(disable_thinking) = patch.disable_thinking_for_reasoning_models {
         set_setting(&tx, KEY_DISABLE_THINKING, &disable_thinking)?;
+    }
+    if let Some(include_translation) = patch.include_translation_in_analysis {
+        set_setting(&tx, KEY_INCLUDE_TRANSLATION, &include_translation)?;
     }
     if let Some(theme) = patch.theme {
         let normalized = match theme.as_str() {

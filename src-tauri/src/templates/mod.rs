@@ -369,6 +369,24 @@ pub fn build_system_prompt(
     fields: &[TemplateField],
     custom_instructions: Option<&str>,
 ) -> (String, String) {
+    build_system_prompt_with_options(
+        name,
+        version,
+        output_language,
+        fields,
+        custom_instructions,
+        false,
+    )
+}
+
+pub fn build_system_prompt_with_options(
+    name: &str,
+    version: i64,
+    output_language: &str,
+    fields: &[TemplateField],
+    custom_instructions: Option<&str>,
+    include_translation: bool,
+) -> (String, String) {
     let lang_label = if output_language == "en-US" {
         "English"
     } else {
@@ -377,6 +395,24 @@ pub fn build_system_prompt(
 
     let mut field_defs = String::new();
     let mut schema_obj = Map::new();
+
+    if include_translation {
+        field_defs.push_str(
+            "- `title_zh` (标题中文翻译, text, 必填): 准确流畅、符合学术规范的中文标题翻译（仅输出译文，不要附加解释或前缀）\n",
+        );
+        field_defs.push_str(
+            "- `abstract_zh` (摘要中文翻译, text, 必填): 忠实准确、保留原文逻辑层次与分段结构的中文学术摘要翻译；若原文未提供摘要，必须返回 `null`，严禁臆造\n",
+        );
+        schema_obj.insert(
+            "title_zh".into(),
+            Value::String("<准确流畅的中文学术标题翻译>".into()),
+        );
+        schema_obj.insert(
+            "abstract_zh".into(),
+            Value::String("<忠实准确的中文学术摘要翻译（若无摘要必须填 null）>".into()),
+        );
+    }
+
     for f in fields {
         let req = if f.required { "必填" } else { "可选" };
         field_defs.push_str(&format!(
@@ -395,8 +431,18 @@ pub fn build_system_prompt(
     let schema_example =
         serde_json::to_string_pretty(&Value::Object(schema_obj)).unwrap_or_else(|_| "{}".into());
 
+    let intro = if include_translation {
+        format!(
+            "你是一位严谨的科研文献结构化信息提取与学术翻译助手。请严格依据用户提供的学术文献标题、题录与摘要，在同一个 JSON 对象中一次完成「标题/摘要中文翻译」及「{name} (v{version})」模板的全部结构化字段提取。"
+        )
+    } else {
+        format!(
+            "你是一位严谨的科研文献结构化信息提取助手。请严格依据用户提供的学术文献标题、题录与摘要，按照「{name} (v{version})」模板提取信息并输出严格合法的 JSON 对象。"
+        )
+    };
+
     let mut prompt = format!(
-        "你是一位严谨的科研文献结构化信息提取助手。请严格依据用户提供的学术文献标题、题录与摘要，按照「{name} (v{version})」模板提取信息并输出严格合法的 JSON 对象。\n\n\
+        "{intro}\n\n\
          # 字段定义\n{field_defs}\n\
          # 强制输出规则\n\
          1. 输出语言：全部自然语言字段必须使用 **{lang_label}** 表述（保留原始英文术语缩写、统计符号与数值）。\n\
@@ -404,8 +450,15 @@ pub fn build_system_prompt(
          3. 纯净 JSON：仅输出单个合法 JSON 对象，绝对不要附加任何解释性文字、前缀或 Markdown 代码块（如 ```json）。\n"
     );
 
+    if include_translation {
+        prompt.push_str(
+            "4. 同步翻译要求：`title_zh` 与 `abstract_zh` 必须始终使用简体中文学术表达，且与模板提取字段合并在同一个 JSON 对象中一次返回；若原文无摘要，仍需翻译标题并将 `abstract_zh` 严格设为 `null`。\n",
+        );
+    }
+
     if let Some(instr) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push_str(&format!("4. 模板补充指令：{instr}\n"));
+        let rule_no = if include_translation { 5 } else { 4 };
+        prompt.push_str(&format!("{rule_no}. 模板补充指令：{instr}\n"));
     }
 
     prompt.push_str(&format!("\n# 目标 JSON 结构示例\n{schema_example}\n"));

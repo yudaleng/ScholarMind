@@ -189,6 +189,16 @@ async fn resolve_batch_run_config(
             }
         });
 
+    let pid_for_proj = project_id.clone();
+    let project_include_translation = state
+        .db
+        .run(move |conn| {
+            crate::projects::get_project_summary(conn, &pid_for_proj)
+                .map(|p| p.include_translation)
+        })
+        .await
+        .unwrap_or(settings.include_translation_in_analysis);
+
     Ok(BatchRunConfig {
         project_id,
         mode,
@@ -204,6 +214,10 @@ async fn resolve_batch_run_config(
         disable_thinking: options
             .disable_thinking
             .unwrap_or(settings.disable_thinking_for_reasoning_models),
+        include_translation: options
+            .include_translation
+            .unwrap_or(project_include_translation),
+        rerun_missing_translation: options.rerun_missing_translation.unwrap_or(false),
         provider_id: provider.id,
         provider_preset: provider.preset,
         base_url: provider.base_url,

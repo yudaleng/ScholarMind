@@ -1,6 +1,9 @@
 import * as React from "react";
 import {
+  AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileCode2,
   FileSpreadsheet,
@@ -8,6 +11,9 @@ import {
   FolderOpen,
   Loader2,
   Quote,
+  RefreshCw,
+  Search,
+  Sparkles,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -20,9 +26,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import {
+  getRecommendedMetricKeys,
+  groupMetricsByCategory,
+} from "@/lib/metrics";
+import {
   buildExportColumnOptions,
+  FALLBACK_RECOMMENDED_METRICS,
   normalizeReviewFilterForIpc,
   resolveExportScopeCount,
   sanitizeFileName,
@@ -33,6 +45,7 @@ import type {
   ExportFormat,
   ExportResultDto,
   ExportScope,
+  JournalMetricsDto,
   MetricDefinition,
   ProjectPaperFilter,
   ProjectSummaryDto,
@@ -49,6 +62,10 @@ interface ExportDialogProps {
   initialScope?: ExportScope;
   metricCatalog: MetricDefinition[];
   boundTemplate: TemplateDto | null;
+  journalMetrics?: Record<string, JournalMetricsDto>;
+  hasEasyscholarKey?: boolean;
+  onRefreshJournalMetrics?: () => Promise<void>;
+  onOpenEasyScholarSettings?: () => void;
 }
 
 const FORMAT_OPTIONS: Array<{
@@ -62,7 +79,7 @@ const FORMAT_OPTIONS: Array<{
     id: "xlsx",
     label: "Excel 工作簿",
     ext: ".xlsx",
-    desc: "含 DOI 蓝色超链接、41 项期刊指标、人工修订优先与超长字段续表",
+    desc: "含 DOI 蓝色超链接、41 项期刊指标、标题/摘要翻译、人工修订优先与超长字段续表",
     icon: FileSpreadsheet,
   },
   {
@@ -98,32 +115,55 @@ export function ExportDialog({
   initialScope,
   metricCatalog,
   boundTemplate,
+  journalMetrics = {},
+  hasEasyscholarKey = false,
+  onRefreshJournalMetrics,
+  onOpenEasyScholarSettings,
 }: ExportDialogProps) {
   const { pushToast } = useToast();
   const [format, setFormat] = React.useState<ExportFormat>("xlsx");
   const [scope, setScope] = React.useState<ExportScope>("filtered");
   const [exporting, setExporting] = React.useState(false);
+  const [refreshingMetrics, setRefreshingMetrics] = React.useState(false);
+  const [metricsExpanded, setMetricsExpanded] = React.useState(false);
+  const [metricSearch, setMetricSearch] = React.useState("");
   const [lastResult, setLastResult] = React.useState<ExportResultDto | null>(
     null,
+  );
+
+  const effectiveCatalog = React.useMemo(
+    () =>
+      metricCatalog.length > 0 ? metricCatalog : FALLBACK_RECOMMENDED_METRICS,
+    [metricCatalog],
   );
 
   const columnOptions = React.useMemo(
     () =>
       buildExportColumnOptions(
         project.selectedMetrics,
-        metricCatalog,
+        effectiveCatalog,
         boundTemplate,
       ),
-    [boundTemplate, metricCatalog, project.selectedMetrics],
+    [boundTemplate, effectiveCatalog, project.selectedMetrics],
   );
 
-  const [checkedCols, setCheckedCols] = React.useState<Set<string>>(() =>
-    new Set(columnOptions.map((c) => c.key)),
+  const defaultCheckedSet = React.useMemo(
+    () =>
+      new Set(
+        columnOptions.filter((c) => c.defaultChecked).map((c) => c.key),
+      ),
+    [columnOptions],
+  );
+
+  const [checkedCols, setCheckedCols] = React.useState<Set<string>>(
+    () => new Set(defaultCheckedSet),
   );
 
   React.useEffect(() => {
     if (open) {
       setLastResult(null);
+      setMetricSearch("");
+      setMetricsExpanded(false);
       if (initialScope) {
         setScope(initialScope);
       } else if (selectedPaperIds.length > 0) {
@@ -133,10 +173,10 @@ export function ExportDialog({
       } else {
         setScope("all");
       }
-      setCheckedCols(new Set(columnOptions.map((c) => c.key)));
+      setCheckedCols(new Set(defaultCheckedSet));
     }
   }, [
-    columnOptions,
+    defaultCheckedSet,
     filteredCount,
     initialScope,
     open,
@@ -153,6 +193,38 @@ export function ExportDialog({
 
   const isTabularFormat = format === "xlsx" || format === "csv";
 
+  const metricOptions = React.useMemo(
+    () => columnOptions.filter((c) => c.group === "metrics"),
+    [columnOptions],
+  );
+  const checkedMetricCount = React.useMemo(
+    () => metricOptions.filter((m) => checkedCols.has(m.key)).length,
+    [checkedCols, metricOptions],
+  );
+
+  const cachedMetricsPaperCount = React.useMemo(
+    () => Object.keys(journalMetrics).length,
+    [journalMetrics],
+  );
+
+  const metricCategoryGroups = React.useMemo(
+    () => groupMetricsByCategory(effectiveCatalog, metricSearch),
+    [effectiveCatalog, metricSearch],
+  );
+
+  const collapsedMetrics = React.useMemo(() => {
+    const recSet = new Set(getRecommendedMetricKeys(effectiveCatalog));
+    const projectSet = new Set(project.selectedMetrics);
+    return metricOptions.filter((m) => {
+      const mk = m.metricKey ?? m.key.replace(/^metric:/, "");
+      return (
+        checkedCols.has(m.key) ||
+        projectSet.has(mk) ||
+        (project.selectedMetrics.length === 0 && recSet.has(mk))
+      );
+    });
+  }, [checkedCols, effectiveCatalog, metricOptions, project.selectedMetrics]);
+
   const toggleCol = (key: string) => {
     setCheckedCols((prev) => {
       const next = new Set(prev);
@@ -160,6 +232,49 @@ export function ExportDialog({
       else next.add(key);
       return next;
     });
+  };
+
+  const applyMetricSelection = (keys: string[]) => {
+    setCheckedCols((prev) => {
+      const next = new Set(prev);
+      for (const m of metricOptions) {
+        next.delete(m.key);
+      }
+      for (const k of keys) {
+        next.add(`metric:${k}`);
+      }
+      return next;
+    });
+  };
+
+  const handleFetchMetricsNow = async () => {
+    setRefreshingMetrics(true);
+    try {
+      const res = await api.refreshProjectJournalMetrics(project.id, false);
+      if (onRefreshJournalMetrics) {
+        await onRefreshJournalMetrics();
+      }
+      if (res.skippedNoKey) {
+        pushToast({
+          title: "尚未配置 EasyScholar Key",
+          description: "请先前往「设置 → 数据源」填入免费 Key 后即可拉取分区与影响因子",
+          variant: "error",
+        });
+      } else {
+        pushToast({
+          title: `期刊指标拉取完成（命中缓存 ${res.cacheHits}，新查询 ${res.fetchedFromApi}）`,
+          variant: "success",
+        });
+      }
+    } catch (err) {
+      pushToast({
+        title: "拉取期刊指标失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    } finally {
+      setRefreshingMetrics(false);
+    }
   };
 
   const handleExport = async () => {
@@ -224,15 +339,23 @@ export function ExportDialog({
     }
   };
 
-  const groupedColumns: Array<{
-    group: "base" | "screening" | "metrics" | "ai";
+  const nonMetricGroups: Array<{
+    group: "base" | "ai" | "screening";
     title: string;
   }> = [
     { group: "base", title: "基础题录" },
-    { group: "screening", title: "人工初筛" },
-    { group: "metrics", title: "EasyScholar 期刊指标" },
-    { group: "ai", title: "AI 分析与人工修订字段" },
+    { group: "ai", title: "AI 翻译与结构化分析" },
+    { group: "screening", title: "初筛与来源" },
   ];
+
+  const showMetricsCacheHint =
+    isTabularFormat &&
+    checkedMetricCount > 0 &&
+    project.paperCount > 0 &&
+    cachedMetricsPaperCount < project.paperCount;
+
+  const isShowingFullMetrics =
+    metricsExpanded || metricSearch.trim().length > 0;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -369,11 +492,21 @@ export function ExportDialog({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setCheckedCols(new Set(defaultCheckedSet))}
+                    className="text-[var(--text-secondary)] hover:underline cursor-pointer"
+                  >
+                    恢复推荐
+                  </button>
+                  <button
+                    type="button"
                     onClick={() =>
                       setCheckedCols(
                         new Set(
                           columnOptions
-                            .filter((c) => c.group === "base" || c.group === "screening")
+                            .filter(
+                              (c) =>
+                                c.group === "base" || c.group === "screening",
+                            )
                             .map((c) => c.key),
                         ),
                       )
@@ -385,38 +518,206 @@ export function ExportDialog({
                 </div>
               </div>
 
-              <div className="space-y-2.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/30 p-3">
-                {groupedColumns.map(({ group, title }) => {
+              <div className="space-y-3 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/30 p-3">
+                {/* Group 1: 基础题录 */}
+                {nonMetricGroups.slice(0, 1).map(({ group, title }) => {
+                  const items = columnOptions.filter((c) => c.group === group);
+                  return (
+                    <div key={group} className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                        {title}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {items.map((col) => (
+                          <ColumnCheckboxPill
+                            key={col.key}
+                            label={col.label}
+                            checked={checkedCols.has(col.key)}
+                            onChange={() => toggleCol(col.key)}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Group 2: 期刊指标（分区/IF/CCF/高校） — NEVER HIDDEN */}
+                <div className="space-y-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+                      <span>期刊指标（分区/IF/CCF/高校）</span>
+                      <Badge variant="secondary" className="text-[10px]">
+                        已选 {checkedMetricCount}/{metricOptions.length}
+                      </Badge>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyMetricSelection(
+                            getRecommendedMetricKeys(effectiveCatalog),
+                          )
+                        }
+                        className="inline-flex items-center gap-0.5 text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        推荐 6 项
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyMetricSelection(
+                            effectiveCatalog.map((m) => m.key),
+                          )
+                        }
+                        className="text-[var(--text-secondary)] hover:underline cursor-pointer"
+                      >
+                        全选 {effectiveCatalog.length} 项
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyMetricSelection([])}
+                        className="text-[var(--text-muted)] hover:underline cursor-pointer"
+                      >
+                        清空
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMetricsExpanded((v) => !v)}
+                        className="inline-flex items-center gap-0.5 font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      >
+                        {isShowingFullMetrics ? (
+                          <>
+                            收起指标库
+                            <ChevronUp className="h-3 w-3" />
+                          </>
+                        ) : (
+                          <>
+                            展开全部 {effectiveCatalog.length} 项指标
+                            <ChevronDown className="h-3 w-3" />
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Quick search over all 41 metrics */}
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <Input
+                      value={metricSearch}
+                      onChange={(e) => setMetricSearch(e.target.value)}
+                      placeholder="搜索全部 41 项期刊指标（如 中科院 / JCR / sciUp / CCF / 北大 / 西电 / xdu）…"
+                      className="h-7 pl-7 text-[11px]"
+                    />
+                  </div>
+
+                  {!isShowingFullMetrics ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {collapsedMetrics.map((col) => (
+                        <ColumnCheckboxPill
+                          key={col.key}
+                          label={col.label}
+                          checked={checkedCols.has(col.key)}
+                          onChange={() => toggleCol(col.key)}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="max-h-52 space-y-2.5 overflow-y-auto pr-1">
+                      {metricCategoryGroups.length === 0 ? (
+                        <div className="py-3 text-center text-[11px] text-[var(--text-muted)]">
+                          未找到匹配的期刊指标
+                        </div>
+                      ) : (
+                        metricCategoryGroups.map((grp) => (
+                          <div key={grp.category} className="space-y-1">
+                            <div className="text-[10px] font-medium text-[var(--text-muted)]">
+                              {grp.categoryLabel}（{grp.items.length}）
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {grp.items.map((item) => {
+                                const colKey = `metric:${item.key}`;
+                                return (
+                                  <ColumnCheckboxPill
+                                    key={colKey}
+                                    label={item.label}
+                                    checked={checkedCols.has(colKey)}
+                                    onChange={() => toggleCol(colKey)}
+                                  />
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+
+                  {showMetricsCacheHint && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--status-warning)]/35 bg-[var(--status-warning-bg)] px-2.5 py-2 text-[11px] text-[var(--status-warning)]">
+                      <div className="flex items-start gap-1.5">
+                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          当前有 <strong>{cachedMetricsPaperCount}/{project.paperCount}</strong> 篇文献已命中期刊指标缓存；其余篇目需配置 EasyScholar Key 后在批跑或点击拉取指标获取。
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {hasEasyscholarKey ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-6 text-[10px]"
+                            disabled={refreshingMetrics}
+                            onClick={() => void handleFetchMetricsNow()}
+                          >
+                            {refreshingMetrics ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3 w-3" />
+                            )}
+                            立即拉取指标
+                          </Button>
+                        ) : (
+                          onOpenEasyScholarSettings && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-6 text-[10px]"
+                              onClick={() => {
+                                onOpenChange(false);
+                                onOpenEasyScholarSettings();
+                              }}
+                            >
+                              前往配置 Key
+                            </Button>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Group 3 & 4: AI 翻译与结构化分析, 初筛与来源 */}
+                {nonMetricGroups.slice(1).map(({ group, title }) => {
                   const items = columnOptions.filter((c) => c.group === group);
                   if (items.length === 0) return null;
                   return (
                     <div key={group} className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                      <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
                         {title}
                       </div>
                       <div className="flex flex-wrap gap-1.5">
-                        {items.map((col) => {
-                          const checked = checkedCols.has(col.key);
-                          return (
-                            <label
-                              key={col.key}
-                              className={cn(
-                                "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] cursor-pointer transition-colors",
-                                checked
-                                  ? "border-[var(--accent-primary)]/40 bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                                  : "border-[var(--border-subtle)] text-[var(--text-muted)] opacity-75",
-                              )}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleCol(col.key)}
-                                className="h-3 w-3 accent-[var(--accent-primary)]"
-                              />
-                              <span>{col.label}</span>
-                            </label>
-                          );
-                        })}
+                        {items.map((col) => (
+                          <ColumnCheckboxPill
+                            key={col.key}
+                            label={col.label}
+                            checked={checkedCols.has(col.key)}
+                            onChange={() => toggleCol(col.key)}
+                          />
+                        ))}
                       </div>
                     </div>
                   );
@@ -489,5 +790,34 @@ export function ExportDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function ColumnCheckboxPill({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: () => void;
+}) {
+  return (
+    <label
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] cursor-pointer transition-colors",
+        checked
+          ? "border-[var(--accent-primary)]/40 bg-[var(--bg-surface)] text-[var(--text-primary)]"
+          : "border-[var(--border-subtle)] text-[var(--text-muted)] opacity-75",
+      )}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={onChange}
+        className="h-3 w-3 accent-[var(--accent-primary)]"
+      />
+      <span>{label}</span>
+    </label>
   );
 }

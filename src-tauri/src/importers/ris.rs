@@ -271,6 +271,7 @@ ER  -
                 template_id: None,
                 download_limit: Some(20),
                 selected_metrics: vec![],
+                ..Default::default()
             },
         )
         .unwrap();

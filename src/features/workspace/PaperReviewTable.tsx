@@ -135,7 +135,7 @@ export function PaperReviewTable({
   const rowVirtualizer = useVirtualizer({
     count: papers.length,
     getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 86,
+    estimateSize: () => 102,
     overscan: 10,
   });
 
@@ -257,6 +257,11 @@ export function PaperReviewTable({
                 <div className="line-clamp-1 text-[13px] font-medium leading-snug text-[var(--text-primary)]">
                   {paper.title}
                 </div>
+                {paper.titleZh && (
+                  <div className="mt-0.5 line-clamp-1 text-[11.5px] leading-snug text-[var(--text-secondary)]">
+                    {paper.titleZh}
+                  </div>
+                )}
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)]">
                   {paper.publicationYear && (
                     <span className="font-mono-code font-medium text-[var(--text-secondary)]">
@@ -384,7 +389,7 @@ export function PaperReviewTable({
             <Input
               value={filter.keyword ?? ""}
               onChange={(e) => onFilterChange({ keyword: e.target.value })}
-              placeholder="搜索标题、作者、期刊、摘要、DOI、PMID、备注或提取结果…"
+              placeholder="搜索标题/译文、作者、期刊、摘要、DOI、PMID、备注或提取结果…"
               className="h-8 pl-8 text-xs"
             />
           </div>

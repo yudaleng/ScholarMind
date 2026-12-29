@@ -192,6 +192,7 @@ pub struct AppSettings {
     pub default_timeout_secs: u32,
     pub default_download_limit: u32,
     pub disable_thinking_for_reasoning_models: bool,
+    pub include_translation_in_analysis: bool,
     pub theme: String,
     pub language: String,
     pub onboarding_completed: bool,
@@ -213,6 +214,7 @@ impl Default for AppSettings {
             default_timeout_secs: 90,
             default_download_limit: 20,
             disable_thinking_for_reasoning_models: true,
+            include_translation_in_analysis: true,
             theme: "system".to_string(),
             language: "zh-CN".to_string(),
             onboarding_completed: false,
@@ -241,6 +243,7 @@ pub struct UpdateAppSettingsInput {
     pub default_timeout_secs: Option<u32>,
     pub default_download_limit: Option<u32>,
     pub disable_thinking_for_reasoning_models: Option<bool>,
+    pub include_translation_in_analysis: Option<bool>,
     pub theme: Option<String>,
     pub language: Option<String>,
     pub onboarding_completed: Option<bool>,
@@ -377,6 +380,7 @@ pub struct ProjectSummaryDto {
     pub template_version: Option<i64>,
     pub template_name: Option<String>,
     pub selected_metrics: Vec<String>,
+    pub include_translation: bool,
     pub status: String,
     pub pause_reason: Option<String>,
     pub paper_count: i64,
@@ -390,7 +394,7 @@ pub struct ProjectSummaryDto {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateProjectInput {
     pub name: String,
@@ -401,6 +405,8 @@ pub struct CreateProjectInput {
     pub download_limit: Option<i64>,
     #[serde(default)]
     pub selected_metrics: Vec<String>,
+    #[serde(default)]
+    pub include_translation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -412,6 +418,7 @@ pub struct UpdateProjectInput {
     pub template_id: Option<String>,
     pub download_limit: Option<i64>,
     pub selected_metrics: Option<Vec<String>>,
+    pub include_translation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,6 +687,8 @@ pub struct BatchAnalysisOptions {
     pub timeout_secs: Option<u32>,
     pub include_easyscholar: Option<bool>,
     pub disable_thinking: Option<bool>,
+    pub include_translation: Option<bool>,
+    pub rerun_missing_translation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -714,6 +723,8 @@ pub struct BatchPreparationSummary {
     pub default_timeout_secs: u32,
     pub has_easyscholar_key: bool,
     pub selected_metrics_count: usize,
+    pub include_translation: bool,
+    pub missing_translation_count: usize,
     pub can_start: bool,
     pub checks: Vec<BatchReadinessCheck>,
 }
@@ -774,6 +785,12 @@ pub struct AnalysisDetailDto {
     pub raw_response: Option<String>,
     pub structured_json: Option<serde_json::Value>,
     pub edited_json: Option<serde_json::Value>,
+    pub title_zh: Option<String>,
+    pub abstract_zh: Option<String>,
+    pub ai_title_zh: Option<String>,
+    pub ai_abstract_zh: Option<String>,
+    pub edited_title_zh: Option<String>,
+    pub edited_abstract_zh: Option<String>,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub estimated_cost_usd: f64,
@@ -853,6 +870,12 @@ pub struct ReviewPaperRowDto {
     pub impact_factor: Option<f64>,
     pub selected_metrics_values: HashMap<String, String>,
     pub effective_fields: HashMap<String, String>,
+    pub title_zh: Option<String>,
+    pub abstract_zh: Option<String>,
+    pub ai_title_zh: Option<String>,
+    pub ai_abstract_zh: Option<String>,
+    pub edited_title_zh: Option<String>,
+    pub edited_abstract_zh: Option<String>,
     pub created_at: i64,
 }
 

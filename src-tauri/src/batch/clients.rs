@@ -14,6 +14,7 @@ pub struct ChatCompletionRequest {
     pub model_id: String,
     pub system_prompt: String,
     pub user_prompt: String,
+    pub max_tokens: u32,
     pub timeout_secs: u64,
     pub disable_thinking: bool,
 }
@@ -120,7 +121,7 @@ impl LlmChatClient for ReqwestLlmChatClient {
                 { "role": "user", "content": req.user_prompt }
             ]),
         );
-        payload.insert("max_tokens".into(), json!(2000));
+        payload.insert("max_tokens".into(), json!(req.max_tokens.max(512)));
         payload.insert("temperature".into(), json!(0.1));
         payload.insert("stream".into(), json!(false));
 

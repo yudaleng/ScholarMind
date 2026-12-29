@@ -177,4 +177,76 @@ mod tests {
             )
             .unwrap();
     }
+
+    #[test]
+    fn v1_to_v2_migration_is_idempotent_and_preserves_existing_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+        // Simulate an existing v1 database before v2 migration
+        let v1_sql = include_str!("migrations/001_initial_schema.sql");
+        conn.execute_batch(v1_sql).unwrap();
+        conn.pragma_update(None, "user_version", 1i64).unwrap();
+        seeds::seed_builtin_templates(&mut conn).unwrap();
+
+        let now = now_ms();
+        let tpl_id: String = conn
+            .query_row("SELECT id FROM templates LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let paper_id = new_id();
+        let proj_id = new_id();
+        let aid = new_id();
+
+        conn.execute(
+            "INSERT INTO papers (id, title_norm, title, created_at, updated_at) VALUES (?1, 'v1 paper', 'V1 Paper', ?2, ?2)",
+            rusqlite::params![paper_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, source_mode, template_id, template_version, created_at, updated_at)
+             VALUES (?1, 'Legacy V1 Project', 'local_import', ?2, 1, ?3, ?3)",
+            rusqlite::params![proj_id, tpl_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, model_id, status, attempts, structured_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 'm1', 'succeeded', 1, '{\"core_conclusion\":\"Legacy conclusion\"}', ?5, ?5)",
+            rusqlite::params![aid, paper_id, proj_id, tpl_id, now],
+        )
+        .unwrap();
+
+        // Run v1 -> v2 upgrade
+        let ver1 = migrations::run_migrations(&mut conn).unwrap();
+        assert_eq!(ver1, 2);
+
+        // Re-run must be 100% idempotent
+        let ver2 = migrations::run_migrations(&mut conn).unwrap();
+        assert_eq!(ver2, 2);
+
+        // Verify old data preserved + new columns default cleanly
+        let [structured, t_zh, a_zh, et_zh, ea_zh]: [Option<String>; 5] = conn
+            .query_row(
+                "SELECT structured_json, title_zh, abstract_zh, edited_title_zh, edited_abstract_zh FROM analysis_results WHERE id = ?1",
+                rusqlite::params![aid],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+            )
+            .unwrap();
+        assert_eq!(
+            structured.as_deref(),
+            Some("{\"core_conclusion\":\"Legacy conclusion\"}")
+        );
+        assert!(t_zh.is_none() && a_zh.is_none() && et_zh.is_none() && ea_zh.is_none());
+
+        let inc_trans: i64 = conn
+            .query_row(
+                "SELECT include_translation FROM projects WHERE id = ?1",
+                rusqlite::params![proj_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inc_trans, 1);
+
+        let settings = repo::load_app_settings(&conn, false, false).unwrap();
+        assert!(settings.include_translation_in_analysis);
+    }
 }

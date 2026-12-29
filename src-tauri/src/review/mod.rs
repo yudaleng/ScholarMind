@@ -104,25 +104,53 @@ pub fn update_paper_screening(
     })
 }
 
-/// Saves manual field edits (`edited_json`) with strict Copy-on-Write isolation:
+/// Saves manual field edits (`edited_json`) and/or translation edits (`edited_title_zh`,
+/// `edited_abstract_zh`) with strict Copy-on-Write isolation:
+/// - For `edited_title_zh` / `edited_abstract_zh`:
+///   - `None` leaves the existing value unchanged;
+///   - `Some("")` (or whitespace) clears the manual override (reverting to AI original);
+///   - `Some(non_empty)` saves the trimmed manual translation.
 /// - If no `active_analysis_id` exists, creates a project-owned manual row.
 /// - If `active_analysis_id` points to a cross-project reused row (`reused_from_cache == 1`
 ///   or `analysis_results.project_id != project_id`), clones a brand-new row owned by
-///   `project_id`, writes `edited_json` to the clone, and switches ONLY this project's
+///   `project_id`, writes edits to the clone, and switches ONLY this project's
 ///   `active_analysis_id` so other projects' snapshots are never mutated.
-/// - If already owned by this project, updates `edited_json` in place.
+/// - If already owned by this project, updates in place.
 pub fn save_paper_analysis_edits(
     conn: &mut Connection,
     project_id: &str,
     paper_id: &str,
-    edited_json: Value,
+    edited_json: Option<Value>,
+    edited_title_zh: Option<String>,
+    edited_abstract_zh: Option<String>,
 ) -> AppResult<AnalysisDetailDto> {
-    if !edited_json.is_object() {
-        return Err(AppError::Validation("人工修订数据必须为 JSON 对象".into()));
-    }
-    let edited_str = serde_json::to_string(&edited_json)?;
-    let now = now_ms();
+    let edited_str = match edited_json {
+        Some(v) => {
+            if !v.is_object() {
+                return Err(AppError::Validation("人工修订数据必须为 JSON 对象".into()));
+            }
+            Some(serde_json::to_string(&v)?)
+        }
+        None => None,
+    };
+    let title_zh_patch: Option<Option<String>> = edited_title_zh.map(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
+    let abstract_zh_patch: Option<Option<String>> = edited_abstract_zh.map(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
 
+    let now = now_ms();
     let tx = conn.transaction()?;
 
     let (pp_id, active_aid, reused_flag): (String, Option<String>, bool) = tx
@@ -146,18 +174,31 @@ pub fn save_paper_analysis_edits(
                 .ok_or_else(|| AppError::Validation("该项目尚未绑定模板，无法保存人工修订".into()))?;
             let tpl_ver = proj_tpl_ver.unwrap_or(1);
             let new_aid = new_id();
+            let final_title_zh = title_zh_patch.flatten();
+            let final_abstract_zh = abstract_zh_patch.flatten();
             tx.execute(
                 r#"
                 INSERT INTO analysis_results (
                     id, paper_id, project_id, template_id, template_version,
                     provider_id, model_id, status, attempts,
                     raw_response, structured_json, edited_json,
+                    edited_title_zh, edited_abstract_zh,
                     prompt_tokens, completion_tokens, estimated_cost_usd,
                     created_at, updated_at, deleted_at
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, 'manual', 'manual', 'succeeded', 0, NULL, NULL, ?6, 0, 0, 0.0, ?7, ?7, NULL)
+                VALUES (?1, ?2, ?3, ?4, ?5, 'manual', 'manual', 'succeeded', 0, NULL, NULL, ?6, ?7, ?8, 0, 0, 0.0, ?9, ?9, NULL)
                 "#,
-                params![new_aid, paper_id, project_id, tpl_id, tpl_ver, edited_str, now],
+                params![
+                    new_aid,
+                    paper_id,
+                    project_id,
+                    tpl_id,
+                    tpl_ver,
+                    edited_str,
+                    final_title_zh,
+                    final_abstract_zh,
+                    now
+                ],
             )?;
             tx.execute(
                 "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
@@ -169,7 +210,8 @@ pub fn save_paper_analysis_edits(
                 .query_row(
                     r#"
                     SELECT project_id, template_id, template_version, provider_id, model_id,
-                           status, attempts, raw_response, structured_json,
+                           status, attempts, raw_response, structured_json, edited_json,
+                           title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
                            prompt_tokens, completion_tokens, estimated_cost_usd,
                            error_code, error_message
                     FROM analysis_results
@@ -187,16 +229,31 @@ pub fn save_paper_analysis_edits(
                             r.get::<_, i64>(6)?,
                             r.get::<_, Option<String>>(7)?,
                             r.get::<_, Option<String>>(8)?,
-                            r.get::<_, i64>(9)?,
-                            r.get::<_, i64>(10)?,
-                            r.get::<_, f64>(11)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, Option<String>>(10)?,
+                            r.get::<_, Option<String>>(11)?,
                             r.get::<_, Option<String>>(12)?,
                             r.get::<_, Option<String>>(13)?,
+                            r.get::<_, i64>(14)?,
+                            r.get::<_, i64>(15)?,
+                            r.get::<_, f64>(16)?,
+                            r.get::<_, Option<String>>(17)?,
+                            r.get::<_, Option<String>>(18)?,
                         ))
                     },
                 )
                 .optional()?
                 .ok_or_else(|| AppError::NotFound("关联的 AI 分析记录不存在".into()))?;
+
+            let final_edited_json = edited_str.or(src.9);
+            let final_edited_title_zh = match title_zh_patch {
+                Some(v) => v,
+                None => src.12,
+            };
+            let final_edited_abstract_zh = match abstract_zh_patch {
+                Some(v) => v,
+                None => src.13,
+            };
 
             let is_shared_or_foreign =
                 reused_flag || src.0.as_deref() != Some(project_id);
@@ -210,10 +267,11 @@ pub fn save_paper_analysis_edits(
                         id, paper_id, project_id, template_id, template_version,
                         provider_id, model_id, status, attempts,
                         raw_response, structured_json, edited_json,
+                        title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
                         prompt_tokens, completion_tokens, estimated_cost_usd,
                         error_code, error_message, created_at, updated_at, deleted_at
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18, NULL)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?22, NULL)
                     "#,
                     params![
                         cloned_aid,
@@ -227,12 +285,16 @@ pub fn save_paper_analysis_edits(
                         src.6,
                         src.7,
                         src.8,
-                        edited_str,
-                        src.9,
+                        final_edited_json,
                         src.10,
                         src.11,
-                        src.12,
-                        src.13,
+                        final_edited_title_zh,
+                        final_edited_abstract_zh,
+                        src.14,
+                        src.15,
+                        src.16,
+                        src.17,
+                        src.18,
                         now,
                     ],
                 )?;
@@ -242,8 +304,21 @@ pub fn save_paper_analysis_edits(
                 )?;
             } else {
                 tx.execute(
-                    "UPDATE analysis_results SET edited_json = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![existing_aid, edited_str, now],
+                    r#"
+                    UPDATE analysis_results
+                    SET edited_json = ?2,
+                        edited_title_zh = ?3,
+                        edited_abstract_zh = ?4,
+                        updated_at = ?5
+                    WHERE id = ?1
+                    "#,
+                    params![
+                        existing_aid,
+                        final_edited_json,
+                        final_edited_title_zh,
+                        final_edited_abstract_zh,
+                        now
+                    ],
                 )?;
             }
         }
@@ -278,7 +353,14 @@ pub fn reset_paper_analysis_edits(
 
     if let Some(aid) = active_aid {
         tx.execute(
-            "UPDATE analysis_results SET edited_json = NULL, updated_at = ?2 WHERE id = ?1 AND project_id = ?3",
+            r#"
+            UPDATE analysis_results
+            SET edited_json = NULL,
+                edited_title_zh = NULL,
+                edited_abstract_zh = NULL,
+                updated_at = ?2
+            WHERE id = ?1 AND project_id = ?3
+            "#,
             params![aid, now, project_id],
         )?;
         tx.execute(
@@ -315,6 +397,12 @@ pub struct HydratedProjectPaper {
     pub is_edited: bool,
     pub raw_response: Option<String>,
     pub effective_fields: HashMap<String, String>,
+    pub title_zh: Option<String>,
+    pub abstract_zh: Option<String>,
+    pub ai_title_zh: Option<String>,
+    pub ai_abstract_zh: Option<String>,
+    pub edited_title_zh: Option<String>,
+    pub edited_abstract_zh: Option<String>,
     pub impact_factor: Option<f64>,
     pub all_metrics: HashMap<String, String>,
     pub selected_metrics_values: HashMap<String, String>,
@@ -401,6 +489,10 @@ pub fn query_hydrated_project_papers(
             ar.raw_response,
             ar.structured_json,
             ar.edited_json,
+            ar.title_zh,
+            ar.abstract_zh,
+            ar.edited_title_zh,
+            ar.edited_abstract_zh,
             pp.created_at
         FROM project_papers pp
         INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
@@ -418,17 +510,27 @@ pub fn query_hydrated_project_papers(
         let raw_response: Option<String> = r.get(18)?;
         let structured_str: Option<String> = r.get(19)?;
         let edited_str: Option<String> = r.get(20)?;
+        let ai_title_zh: Option<String> = r.get(21)?;
+        let ai_abstract_zh: Option<String> = r.get(22)?;
+        let edited_title_zh: Option<String> = r.get(23)?;
+        let edited_abstract_zh: Option<String> = r.get(24)?;
 
         let analysis_status = match raw_status.as_deref() {
             Some("succeeded") if reused_from_cache => "reused_cache".to_string(),
             Some(s) => s.to_string(),
             None => "pending".to_string(),
         };
-        let is_edited = edited_str
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "null");
+        let has_edited_json = edited_str.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            !t.is_empty() && t != "null" && t != "{}"
+        });
+        let is_edited = has_edited_json
+            || edited_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || edited_abstract_zh.as_deref().is_some_and(|s| !s.trim().is_empty());
         let effective_fields =
             merge_effective_fields(structured_str.as_deref(), edited_str.as_deref());
+        let title_zh = edited_title_zh.clone().or_else(|| ai_title_zh.clone());
+        let abstract_zh = edited_abstract_zh.clone().or_else(|| ai_abstract_zh.clone());
 
         let all_metrics = journal_metrics_map
             .get(&paper_id)
@@ -467,10 +569,16 @@ pub fn query_hydrated_project_papers(
             is_edited,
             raw_response,
             effective_fields,
+            title_zh,
+            abstract_zh,
+            ai_title_zh,
+            ai_abstract_zh,
+            edited_title_zh,
+            edited_abstract_zh,
             impact_factor,
             all_metrics,
             selected_metrics_values,
-            created_at: r.get(21)?,
+            created_at: r.get(25)?,
         })
     })?;
 
@@ -603,6 +711,14 @@ fn matches_filter(
 
     if let Some(kw) = kw_lower {
         let hit = item.title.to_lowercase().contains(kw)
+            || item
+                .title_zh
+                .as_deref()
+                .is_some_and(|t| t.to_lowercase().contains(kw))
+            || item
+                .abstract_zh
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase().contains(kw))
             || item.authors.iter().any(|a| a.to_lowercase().contains(kw))
             || item
                 .journal_full
@@ -673,6 +789,12 @@ pub fn list_review_papers(
             impact_factor: h.impact_factor,
             selected_metrics_values: h.selected_metrics_values,
             effective_fields: h.effective_fields,
+            title_zh: h.title_zh,
+            abstract_zh: h.abstract_zh,
+            ai_title_zh: h.ai_title_zh,
+            ai_abstract_zh: h.ai_abstract_zh,
+            edited_title_zh: h.edited_title_zh,
+            edited_abstract_zh: h.edited_abstract_zh,
             created_at: h.created_at,
         })
         .collect())
@@ -707,6 +829,7 @@ mod tests {
                 template_id: None,
                 download_limit: Some(20),
                 selected_metrics: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -719,6 +842,7 @@ mod tests {
                 template_id: proj_a.template_id.clone(),
                 download_limit: Some(20),
                 selected_metrics: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -774,7 +898,9 @@ mod tests {
             &mut conn,
             &proj_b.id,
             &paper_id,
-            json!({ "core_conclusion": "Project B Manual Revision" }),
+            Some(json!({ "core_conclusion": "Project B Manual Revision" })),
+            None,
+            None,
         )
         .unwrap();
 
@@ -819,6 +945,7 @@ mod tests {
                 template_id: None,
                 download_limit: Some(20),
                 selected_metrics: vec!["sciif".into(), "xdu".into()],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -906,5 +1033,123 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].title, "High Impact Nature Paper");
         assert_eq!(filtered[0].screening_note.as_deref(), Some("核心必读"));
+    }
+
+    #[test]
+    fn cow_translation_edits_isolate_projects_support_chinese_search_and_reset_cleanly() {
+        let mut conn = setup_conn();
+        let proj_a = projects::create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "Trans Project A".into(),
+                source_mode: Some("local_import".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let proj_b = projects::create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "Trans Project B".into(),
+                source_mode: Some("local_import".into()),
+                template_id: proj_a.template_id.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let paper = PaperCandidate {
+            pmid: Some("88881".into()),
+            doi: Some("10.1000/trans-cow".into()),
+            title: "Gut Microbiota Modulation in Immunotherapy".into(),
+            authors: vec!["Li, Wei".into()],
+            journal_full: Some("Nature".into()),
+            journal_abbr: None,
+            publication_year: Some(2025),
+            keywords: vec![],
+            abstract_text: Some("Original English abstract.".into()),
+            extra_fields: Default::default(),
+            raw_record: None,
+            source_type: "pubmed".into(),
+            source_file: None,
+        };
+
+        ingest_papers_batch(&mut conn, &proj_a.id, vec![paper.clone()]).unwrap();
+        let paper_id = projects::list_project_papers(&conn, &proj_a.id, Default::default())
+            .unwrap()[0]
+            .paper_id
+            .clone();
+
+        let aid_a = new_id();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, model_id, status, attempts, structured_json, title_zh, abstract_zh, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'm1', 'succeeded', 1, '{\"core_conclusion\":\"AI结论\"}', 'AI原始中文标题', 'AI原始中文摘要', ?6, ?6)",
+            params![
+                aid_a,
+                paper_id,
+                proj_a.id,
+                proj_a.template_id.as_deref().unwrap(),
+                proj_a.template_version.unwrap(),
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE project_papers SET active_analysis_id = ?2 WHERE project_id = ?1 AND paper_id = ?3",
+            params![proj_a.id, aid_a, paper_id],
+        )
+        .unwrap();
+
+        // Project B reuses Project A's analysis (including AI translations)
+        let stats_b = ingest_papers_batch(&mut conn, &proj_b.id, vec![paper]).unwrap();
+        assert_eq!(stats_b.reused_cache, 1);
+
+        // Edit translation in Project B -> CoW clone must isolate Project A!
+        let edited_b = save_paper_analysis_edits(
+            &mut conn,
+            &proj_b.id,
+            &paper_id,
+            None,
+            Some("项目B人工精修标题".into()),
+            Some("项目B人工精修摘要".into()),
+        )
+        .unwrap();
+        assert_ne!(edited_b.id, aid_a);
+        assert_eq!(edited_b.title_zh.as_deref(), Some("项目B人工精修标题"));
+        assert_eq!(edited_b.abstract_zh.as_deref(), Some("项目B人工精修摘要"));
+        assert_eq!(edited_b.ai_title_zh.as_deref(), Some("AI原始中文标题"));
+        assert_eq!(edited_b.edited_title_zh.as_deref(), Some("项目B人工精修标题"));
+
+        // Project A snapshot remains completely untouched
+        let detail_a = get_paper_analysis_detail(&conn, &proj_a.id, &paper_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail_a.id, aid_a);
+        assert_eq!(detail_a.title_zh.as_deref(), Some("AI原始中文标题"));
+        assert!(detail_a.edited_title_zh.is_none());
+
+        // Chinese keyword search finds the English paper via translated title/abstract!
+        let found_zh = list_review_papers(
+            &conn,
+            &proj_b.id,
+            &ProjectPaperFilter {
+                keyword: Some("人工精修标题".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found_zh.len(), 1);
+        assert!(found_zh[0].is_edited);
+        assert_eq!(found_zh[0].title_zh.as_deref(), Some("项目B人工精修标题"));
+
+        // Reset restores AI original translations cleanly
+        let reset_b = reset_paper_analysis_edits(&mut conn, &proj_b.id, &paper_id)
+            .unwrap()
+            .unwrap();
+        assert!(reset_b.edited_title_zh.is_none());
+        assert!(reset_b.edited_abstract_zh.is_none());
+        assert_eq!(reset_b.title_zh.as_deref(), Some("AI原始中文标题"));
+        assert_eq!(reset_b.abstract_zh.as_deref(), Some("AI原始中文摘要"));
     }
 }

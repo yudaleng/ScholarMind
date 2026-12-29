@@ -73,7 +73,9 @@ interface ProjectStoreState {
   ) => Promise<ScreeningUpdateResult | null>;
   savePaperEdits: (
     paperId: string,
-    editedJson: Record<string, unknown>,
+    editedJson?: Record<string, unknown> | null,
+    editedTitleZh?: string | null,
+    editedAbstractZh?: string | null,
   ) => Promise<AnalysisDetailDto | null>;
   resetPaperEdits: (paperId: string) => Promise<AnalysisDetailDto | null>;
   removePapersFromActiveProject: (paperIds: string[]) => Promise<number>;
@@ -454,13 +456,20 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
     return result;
   },
 
-  savePaperEdits: async (paperId, editedJson) => {
+  savePaperEdits: async (
+    paperId,
+    editedJson,
+    editedTitleZh,
+    editedAbstractZh,
+  ) => {
     const projectId = get().activeProjectId;
     if (!projectId) return null;
     const saved = await api.savePaperAnalysisEdits(
       projectId,
       paperId,
       editedJson,
+      editedTitleZh,
+      editedAbstractZh,
     );
 
     const nextEffective: Record<string, string> = {};
@@ -472,6 +481,13 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
       if (v === null || v === undefined) continue;
       nextEffective[k] = Array.isArray(v) ? v.join("；") : String(v);
     }
+
+    const hasEditedFields = Boolean(
+      saved.editedJson && Object.keys(saved.editedJson).length > 0,
+    );
+    const hasEditedTranslation = Boolean(
+      saved.editedTitleZh || saved.editedAbstractZh,
+    );
 
     set((s) => ({
       selectedPaperAnalysis:
@@ -490,8 +506,14 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
               reusedFromCache: false,
               activeAnalysisId: saved.id,
               analysisStatus: "succeeded",
-              isEdited: true,
+              isEdited: hasEditedFields || hasEditedTranslation,
               effectiveFields: nextEffective,
+              titleZh: saved.titleZh ?? null,
+              abstractZh: saved.abstractZh ?? null,
+              aiTitleZh: saved.aiTitleZh ?? null,
+              aiAbstractZh: saved.aiAbstractZh ?? null,
+              editedTitleZh: saved.editedTitleZh ?? null,
+              editedAbstractZh: saved.editedAbstractZh ?? null,
             }
           : row,
       ),
@@ -522,6 +544,12 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
               ...row,
               isEdited: false,
               effectiveFields: nextEffective,
+              titleZh: restored?.titleZh ?? null,
+              abstractZh: restored?.abstractZh ?? null,
+              aiTitleZh: restored?.aiTitleZh ?? null,
+              aiAbstractZh: restored?.aiAbstractZh ?? null,
+              editedTitleZh: null,
+              editedAbstractZh: null,
             }
           : row,
       ),

@@ -366,12 +366,16 @@ export const api = {
   savePaperAnalysisEdits: (
     projectId: string,
     paperId: string,
-    editedJson: Record<string, unknown>,
+    editedJson?: Record<string, unknown> | null,
+    editedTitleZh?: string | null,
+    editedAbstractZh?: string | null,
   ) =>
     invoke<AnalysisDetailDto>("save_paper_analysis_edits", {
       projectId,
       paperId,
-      editedJson,
+      editedJson: editedJson ?? null,
+      editedTitleZh: editedTitleZh === undefined ? null : editedTitleZh,
+      editedAbstractZh: editedAbstractZh === undefined ? null : editedAbstractZh,
     }),
 
   resetPaperAnalysisEdits: (projectId: string, paperId: string) =>

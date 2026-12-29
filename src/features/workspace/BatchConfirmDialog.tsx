@@ -48,22 +48,58 @@ export function BatchConfirmDialog({
 
   const [concurrency, setConcurrency] = React.useState(2);
   const [includeEasyScholar, setIncludeEasyScholar] = React.useState(true);
+  const [includeTranslation, setIncludeTranslation] = React.useState(true);
+  const [rerunMissingTranslation, setRerunMissingTranslation] =
+    React.useState(false);
   const [starting, setStarting] = React.useState(false);
+
+  const loadPreparation = React.useCallback(
+    async (
+      opts?: { includeTranslation?: boolean; rerunMissingTranslation?: boolean },
+      initControls = false,
+    ) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.prepareBatchAnalysis(projectId, opts);
+        setPrep(res);
+        if (initControls) {
+          setConcurrency(res.defaultConcurrency);
+          setIncludeEasyScholar(res.hasEasyscholarKey);
+          setIncludeTranslation(res.includeTranslation);
+          setRerunMissingTranslation(false);
+        }
+      } catch (err) {
+        setError(extractErrorMessage(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [projectId],
+  );
 
   React.useEffect(() => {
     if (!open || !projectId) return;
-    setLoading(true);
-    setError(null);
-    void api
-      .prepareBatchAnalysis(projectId)
-      .then((res) => {
-        setPrep(res);
-        setConcurrency(res.defaultConcurrency);
-        setIncludeEasyScholar(res.hasEasyscholarKey && res.selectedMetricsCount > 0);
-      })
-      .catch((err) => setError(extractErrorMessage(err)))
-      .finally(() => setLoading(false));
-  }, [open, projectId]);
+    void loadPreparation(undefined, true);
+  }, [open, projectId, loadPreparation]);
+
+  const handleToggleTranslation = (checked: boolean) => {
+    setIncludeTranslation(checked);
+    const nextRerun = checked ? rerunMissingTranslation : false;
+    if (!checked) setRerunMissingTranslation(false);
+    void loadPreparation(
+      { includeTranslation: checked, rerunMissingTranslation: nextRerun },
+      false,
+    );
+  };
+
+  const handleToggleRerunMissingTranslation = (checked: boolean) => {
+    setRerunMissingTranslation(checked);
+    void loadPreparation(
+      { includeTranslation, rerunMissingTranslation: checked },
+      false,
+    );
+  };
 
   const handleConfirm = async () => {
     setStarting(true);
@@ -71,6 +107,8 @@ export function BatchConfirmDialog({
       await onConfirmStart({
         concurrency: Math.min(10, Math.max(1, concurrency)),
         includeEasyscholar: includeEasyScholar,
+        includeTranslation,
+        rerunMissingTranslation: includeTranslation && rerunMissingTranslation,
       });
       onOpenChange(false);
     } finally {
@@ -177,35 +215,71 @@ export function BatchConfirmDialog({
             </div>
 
             {/* Runtime Options */}
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-[var(--border-default)] px-3.5 py-2.5">
-              <div className="flex items-center gap-2">
-                <Label htmlFor="batch-concurrency-input">并发数 (1–10)</Label>
-                <Input
-                  id="batch-concurrency-input"
-                  type="number"
-                  min={1}
-                  max={10}
-                  value={concurrency}
-                  onChange={(e) => setConcurrency(Number(e.target.value) || 2)}
-                  className="h-7 w-16 text-xs"
-                />
+            <div className="space-y-3 rounded-lg border border-[var(--border-default)] px-3.5 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-2">
+                  <Label htmlFor="batch-concurrency-input">并发数 (1–10)</Label>
+                  <Input
+                    id="batch-concurrency-input"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={concurrency}
+                    onChange={(e) => setConcurrency(Number(e.target.value) || 2)}
+                    className="h-7 w-16 text-xs"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+                  <Switch
+                    checked={includeEasyScholar}
+                    onCheckedChange={setIncludeEasyScholar}
+                    disabled={!prep.hasEasyscholarKey}
+                  />
+                  <span>
+                    阶段一查询 EasyScholar 指标
+                    {!prep.hasEasyscholarKey && (
+                      <Badge variant="outline" className="ml-1.5 text-[10px]">
+                        未配 Key 自动跳过
+                      </Badge>
+                    )}
+                  </span>
+                </label>
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                <Switch
-                  checked={includeEasyScholar}
-                  onCheckedChange={setIncludeEasyScholar}
-                  disabled={!prep.hasEasyscholarKey}
-                />
-                <span>
-                  阶段一查询 EasyScholar 指标
-                  {!prep.hasEasyscholarKey && (
-                    <Badge variant="outline" className="ml-1.5 text-[10px]">
-                      未配 Key 自动跳过
-                    </Badge>
-                  )}
-                </span>
-              </label>
+              <div className="border-t border-[var(--border-subtle)] pt-2.5 space-y-2">
+                <label className="flex items-start justify-between gap-3 text-xs cursor-pointer">
+                  <div className="space-y-0.5">
+                    <div className="font-medium text-[var(--text-primary)]">
+                      同步翻译标题与摘要（中文）
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      与 AI 结构化提取在同一次请求中完成，不增加额外请求次数（自动将最大输出调高至 4096 Token 防截断）。
+                    </p>
+                  </div>
+                  <Switch
+                    checked={includeTranslation}
+                    onCheckedChange={handleToggleTranslation}
+                    aria-label="同步翻译标题与摘要（中文）"
+                  />
+                </label>
+
+                {includeTranslation && prep.missingTranslationCount > 0 && (
+                  <label className="flex items-center gap-2 rounded-md bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={rerunMissingTranslation}
+                      onChange={(e) =>
+                        handleToggleRerunMissingTranslation(e.target.checked)
+                      }
+                      className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+                    />
+                    <span>
+                      为 <strong>{prep.missingTranslationCount}</strong> 篇已有旧分析但尚无译文的文献补跑标题与摘要翻译（仅本项目生效，不篡改他项快照）
+                    </span>
+                  </label>
+                )}
+              </div>
             </div>
           </div>
         ) : null}

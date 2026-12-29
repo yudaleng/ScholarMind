@@ -18,6 +18,13 @@ pub struct PaperInputFields<'a> {
 ///   a strict no-hallucination `null` instruction (never drops the paper unless
 ///   both abstract and metadata are completely empty).
 pub fn build_paper_analysis_input(paper: &PaperInputFields<'_>) -> Option<(String, bool)> {
+    build_paper_analysis_input_with_translation(paper, false)
+}
+
+pub fn build_paper_analysis_input_with_translation(
+    paper: &PaperInputFields<'_>,
+    include_translation: bool,
+) -> Option<(String, bool)> {
     let abs = paper
         .abstract_text
         .map(str::trim)
@@ -54,14 +61,46 @@ pub fn build_paper_analysis_input(paper: &PaperInputFields<'_>) -> Option<(Strin
         out.push_str(abstract_body);
         Some((out, false))
     } else if !meta_lines.is_empty() {
+        let translation_note = if include_translation {
+            "仍请将标题准确翻译为中文填入 `title_zh`，因原文无摘要，`abstract_zh` 必须返回 null，严禁臆造。"
+        } else {
+            ""
+        };
         let fallback = format!(
-            "注意：原始记录未提供摘要。以下仅为有限的文献题录信息，请仅基于这些明确信息提取对应字段；无法判断的字段必须返回 null，严禁猜测或臆造。\n\n{}",
+            "注意：原始记录未提供摘要。以下仅为有限的文献题录信息，请仅基于这些明确信息提取对应字段；无法判断的字段必须返回 null，严禁猜测或臆造。{translation_note}\n\n{}",
             meta_lines.join("\n")
         );
         Some((fallback, true))
     } else {
         None
     }
+}
+
+fn clean_translation_value(val: Option<Value>) -> Option<String> {
+    match val {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts and removes reserved translation keys (`title_zh`, `abstract_zh`) from the
+/// parsed LLM JSON object so custom template `structured_json` remains completely clean.
+/// When `has_abstract == false`, `abstract_zh` is forced to `None` to prevent hallucinated summaries.
+pub fn extract_translation_fields(
+    structured: &mut Map<String, Value>,
+    has_abstract: bool,
+) -> (Option<String>, Option<String>) {
+    let title_zh = clean_translation_value(structured.remove("title_zh"));
+    let raw_abstract_zh = clean_translation_value(structured.remove("abstract_zh"));
+    let abstract_zh = if has_abstract { raw_abstract_zh } else { None };
+    (title_zh, abstract_zh)
 }
 
 #[derive(Debug, Clone)]

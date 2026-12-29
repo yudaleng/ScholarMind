@@ -48,7 +48,9 @@ interface PaperDetailDrawerProps {
   ) => Promise<void>;
   onSavePaperEdits: (
     paperId: string,
-    editedJson: Record<string, unknown>,
+    editedJson?: Record<string, unknown> | null,
+    editedTitleZh?: string | null,
+    editedAbstractZh?: string | null,
   ) => Promise<void>;
   onResetPaperEdits: (paperId: string) => Promise<void>;
   onForceRerun: (paperId: string) => void;
@@ -81,10 +83,25 @@ export function PaperDetailDrawer({
   const [fieldDraft, setFieldDraft] = React.useState("");
   const [savingField, setSavingField] = React.useState(false);
 
+  const [editingTitleZh, setEditingTitleZh] = React.useState(false);
+  const [titleZhDraft, setTitleZhDraft] = React.useState("");
+  const [savingTitleZh, setSavingTitleZh] = React.useState(false);
+
+  const [abstractViewMode, setAbstractViewMode] = React.useState<
+    "bilingual" | "original" | "translation"
+  >("bilingual");
+  const [editingAbstractZh, setEditingAbstractZh] = React.useState(false);
+  const [abstractZhDraft, setAbstractZhDraft] = React.useState("");
+  const [savingAbstractZh, setSavingAbstractZh] = React.useState(false);
+
   React.useEffect(() => {
     setNoteDraft(detail?.screeningNote ?? "");
     setEditingFieldKey(null);
     setFieldDraft("");
+    setEditingTitleZh(false);
+    setTitleZhDraft("");
+    setEditingAbstractZh(false);
+    setAbstractZhDraft("");
   }, [detail?.paperId, detail?.screeningNote]);
 
   if (loading) {
@@ -131,10 +148,71 @@ export function PaperDetailDrawer({
 
   const structuredObj = analysisDetail?.structuredJson ?? {};
   const editedObj = analysisDetail?.editedJson ?? null;
-  const isEdited = Boolean(editedObj && Object.keys(editedObj).length > 0);
+  const effectiveTitleZh =
+    analysisDetail?.titleZh ??
+    analysisDetail?.editedTitleZh ??
+    analysisDetail?.aiTitleZh ??
+    null;
+  const effectiveAbstractZh =
+    analysisDetail?.abstractZh ??
+    analysisDetail?.editedAbstractZh ??
+    analysisDetail?.aiAbstractZh ??
+    null;
+  const isTitleZhEdited = Boolean(analysisDetail?.editedTitleZh);
+  const isAbstractZhEdited = Boolean(analysisDetail?.editedAbstractZh);
+  const isEdited = Boolean(
+    (editedObj && Object.keys(editedObj).length > 0) ||
+      isTitleZhEdited ||
+      isAbstractZhEdited,
+  );
   const effectiveMap: Record<string, unknown> = {
     ...structuredObj,
     ...(editedObj ?? {}),
+  };
+
+  const handleSaveTitleZh = async () => {
+    setSavingTitleZh(true);
+    try {
+      await onSavePaperEdits(detail.paperId, undefined, titleZhDraft, undefined);
+      setEditingTitleZh(false);
+    } finally {
+      setSavingTitleZh(false);
+    }
+  };
+
+  const handleRevertTitleZh = async () => {
+    setSavingTitleZh(true);
+    try {
+      await onSavePaperEdits(detail.paperId, undefined, "", undefined);
+      setEditingTitleZh(false);
+    } finally {
+      setSavingTitleZh(false);
+    }
+  };
+
+  const handleSaveAbstractZh = async () => {
+    setSavingAbstractZh(true);
+    try {
+      await onSavePaperEdits(
+        detail.paperId,
+        undefined,
+        undefined,
+        abstractZhDraft,
+      );
+      setEditingAbstractZh(false);
+    } finally {
+      setSavingAbstractZh(false);
+    }
+  };
+
+  const handleRevertAbstractZh = async () => {
+    setSavingAbstractZh(true);
+    try {
+      await onSavePaperEdits(detail.paperId, undefined, undefined, "");
+      setEditingAbstractZh(false);
+    } finally {
+      setSavingAbstractZh(false);
+    }
   };
 
   const beginEditField = (key: string, currentVal: unknown) => {
@@ -275,6 +353,100 @@ export function PaperDetailDrawer({
           <h3 className="text-sm font-semibold leading-snug text-[var(--text-primary)]">
             {detail.title}
           </h3>
+
+          {/* Chinese Title Translation (CoW Inline Editable) */}
+          <div
+            className={cn(
+              "mt-2 rounded-md border px-2.5 py-2",
+              isTitleZhEdited
+                ? "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)]/35"
+                : "border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40",
+            )}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                <span>标题翻译</span>
+                {isTitleZhEdited && (
+                  <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9px] font-medium text-[var(--accent-primary)]">
+                    人工修订
+                  </span>
+                )}
+              </div>
+              {!editingTitleZh && (
+                <div className="flex items-center gap-1">
+                  {isTitleZhEdited && (
+                    <button
+                      type="button"
+                      disabled={savingTitleZh}
+                      onClick={() => void handleRevertTitleZh()}
+                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-[var(--status-warning)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <Undo2 className="h-2.5 w-2.5" />
+                      还原 AI 原值
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTitleZhDraft(effectiveTitleZh ?? "");
+                      setEditingTitleZh(true);
+                    }}
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Pencil className="h-2.5 w-2.5" />
+                    {effectiveTitleZh ? "编辑" : "添加译文"}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {editingTitleZh ? (
+              <div className="mt-1.5 space-y-1.5">
+                <textarea
+                  value={titleZhDraft}
+                  onChange={(e) => setTitleZhDraft(e.target.value)}
+                  rows={2}
+                  placeholder="输入中文学术标题翻译…"
+                  className="w-full rounded border border-[var(--accent-primary)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)] focus:outline-none"
+                  autoFocus
+                />
+                <div className="flex justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 text-[11px]"
+                    onClick={() => setEditingTitleZh(false)}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-6 text-[11px]"
+                    disabled={savingTitleZh}
+                    onClick={() => void handleSaveTitleZh()}
+                  >
+                    {savingTitleZh ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Check className="h-3 w-3" />
+                    )}
+                    保存译文
+                  </Button>
+                </div>
+              </div>
+            ) : effectiveTitleZh ? (
+              <p className="mt-1 text-xs leading-relaxed text-[var(--text-primary)]">
+                {effectiveTitleZh}
+              </p>
+            ) : (
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                暂无标题译文（批量分析开启「同步翻译」时将自动生成，或点击右上角手动编辑）。
+              </p>
+            )}
+          </div>
+
           {(detail.journalFull || detail.journalAbbr) && (
             <p className="mt-1.5 text-xs font-medium text-[var(--text-secondary)]">
               {detail.journalFull ?? detail.journalAbbr}
@@ -574,19 +746,158 @@ export function PaperDetailDrawer({
 
         <Separator />
 
-        {/* Abstract */}
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            摘要
-          </div>
-          {detail.abstractText ? (
-            <div className="whitespace-pre-line text-xs leading-relaxed text-[var(--text-secondary)]">
-              {detail.abstractText}
+        {/* Abstract: Bilingual / Original / Translation with CoW Inline Edit */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              <span>摘要</span>
+              {isAbstractZhEdited && (
+                <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9px] font-medium normal-case text-[var(--accent-primary)]">
+                  译文已修订
+                </span>
+              )}
             </div>
-          ) : (
+            <div className="inline-flex rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)]/50 p-0.5 text-[10px]">
+              {(
+                [
+                  { id: "bilingual", label: "双语对照" },
+                  { id: "original", label: "原文" },
+                  { id: "translation", label: "译文" },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setAbstractViewMode(tab.id)}
+                  className={cn(
+                    "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                    abstractViewMode === tab.id
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {!detail.abstractText && !effectiveAbstractZh ? (
             <p className="rounded-md border border-dashed border-[var(--border-default)] p-3 text-xs text-[var(--text-muted)]">
-              该文献暂无摘要（已自动支持无摘要题录兜底提取，不臆造结论）。
+              该文献暂无摘要（已自动支持无摘要题录兜底提取，不臆造结论与摘要译文）。
             </p>
+          ) : (
+            <div className="space-y-2">
+              {(abstractViewMode === "bilingual" ||
+                abstractViewMode === "original") && (
+                <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                  <div className="mb-1 text-[10px] font-semibold text-[var(--text-muted)]">
+                    摘要原文
+                  </div>
+                  {detail.abstractText ? (
+                    <div className="whitespace-pre-line text-xs leading-relaxed text-[var(--text-secondary)]">
+                      {detail.abstractText}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      原始记录未提供摘要原文。
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {(abstractViewMode === "bilingual" ||
+                abstractViewMode === "translation") && (
+                <div
+                  className={cn(
+                    "rounded-md border p-3",
+                    isAbstractZhEdited
+                      ? "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)]/25"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-subtle)]/35",
+                  )}
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold text-[var(--text-secondary)]">
+                      摘要译文（中文）
+                    </span>
+                    {!editingAbstractZh && (
+                      <div className="flex items-center gap-1">
+                        {isAbstractZhEdited && (
+                          <button
+                            type="button"
+                            disabled={savingAbstractZh}
+                            onClick={() => void handleRevertAbstractZh()}
+                            className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-[var(--status-warning)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                          >
+                            <Undo2 className="h-2.5 w-2.5" />
+                            还原 AI 原值
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAbstractZhDraft(effectiveAbstractZh ?? "");
+                            setEditingAbstractZh(true);
+                          }}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <Pencil className="h-2.5 w-2.5" />
+                          {effectiveAbstractZh ? "编辑译文" : "添加译文"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {editingAbstractZh ? (
+                    <div className="space-y-1.5">
+                      <textarea
+                        value={abstractZhDraft}
+                        onChange={(e) => setAbstractZhDraft(e.target.value)}
+                        rows={5}
+                        placeholder="输入中文学术摘要翻译…"
+                        className="w-full rounded border border-[var(--accent-primary)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)] focus:outline-none"
+                        autoFocus
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 text-[11px]"
+                          onClick={() => setEditingAbstractZh(false)}
+                        >
+                          取消
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-6 text-[11px]"
+                          disabled={savingAbstractZh}
+                          onClick={() => void handleSaveAbstractZh()}
+                        >
+                          {savingAbstractZh ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Check className="h-3 w-3" />
+                          )}
+                          保存译文
+                        </Button>
+                      </div>
+                    </div>
+                  ) : effectiveAbstractZh ? (
+                    <div className="whitespace-pre-line text-xs leading-relaxed text-[var(--text-primary)]">
+                      {effectiveAbstractZh}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      {detail.abstractText
+                        ? "暂无摘要译文（批量分析开启「同步翻译」时将与 AI 提取同步生成）。"
+                        : "原文无摘要，系统不自动生成臆造译文。"}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
 

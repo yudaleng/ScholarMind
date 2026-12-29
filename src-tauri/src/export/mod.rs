@@ -6,7 +6,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use rust_xlsxwriter::{Color, Format, FormatUnderline, Url, Workbook};
 
-use crate::easyscholar::metric_catalog;
+use crate::easyscholar::{metric_catalog, recommended_metric_keys};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ExportProjectPapersRequest, ExportResultDto, ProjectPaperFilter, TemplateDto,
@@ -71,12 +71,14 @@ fn analysis_status_cn(item: &HydratedProjectPaper) -> String {
 #[derive(Debug, Clone)]
 enum ExportColumn {
     Title,
+    TitleZh,
     Authors,
     Journal,
     PublicationYear,
     Doi,
     Pmid,
     AbstractText,
+    AbstractZh,
     ScreeningStatus,
     ScreeningNote,
     Metric { key: String, label: String },
@@ -90,12 +92,14 @@ impl ExportColumn {
     fn header(&self) -> String {
         match self {
             Self::Title => "标题".into(),
+            Self::TitleZh => "标题翻译".into(),
             Self::Authors => "作者".into(),
             Self::Journal => "期刊".into(),
             Self::PublicationYear => "发表年份".into(),
             Self::Doi => "DOI".into(),
             Self::Pmid => "PMID".into(),
             Self::AbstractText => "摘要".into(),
+            Self::AbstractZh => "摘要翻译".into(),
             Self::ScreeningStatus => "初筛状态".into(),
             Self::ScreeningNote => "初筛备注".into(),
             Self::Metric { label, .. } => label.clone(),
@@ -109,12 +113,14 @@ impl ExportColumn {
     fn key_id(&self) -> String {
         match self {
             Self::Title => "title".into(),
+            Self::TitleZh => "meta:title_zh".into(),
             Self::Authors => "authors".into(),
             Self::Journal => "journal".into(),
             Self::PublicationYear => "publication_year".into(),
             Self::Doi => "doi".into(),
             Self::Pmid => "pmid".into(),
             Self::AbstractText => "abstract_text".into(),
+            Self::AbstractZh => "meta:abstract_zh".into(),
             Self::ScreeningStatus => "screening_status".into(),
             Self::ScreeningNote => "screening_note".into(),
             Self::Metric { key, .. } => format!("metric:{key}"),
@@ -128,6 +134,7 @@ impl ExportColumn {
     fn value_for(&self, item: &HydratedProjectPaper) -> String {
         match self {
             Self::Title => item.title.clone(),
+            Self::TitleZh => item.title_zh.clone().unwrap_or_default(),
             Self::Authors => item.authors.join("; "),
             Self::Journal => item
                 .journal_full
@@ -141,6 +148,7 @@ impl ExportColumn {
             Self::Doi => item.doi.clone().unwrap_or_default(),
             Self::Pmid => item.pmid.clone().unwrap_or_default(),
             Self::AbstractText => item.abstract_text.clone().unwrap_or_default(),
+            Self::AbstractZh => item.abstract_zh.clone().unwrap_or_default(),
             Self::ScreeningStatus => screening_status_cn(&item.screening_status).into(),
             Self::ScreeningNote => item.screening_note.clone().unwrap_or_default(),
             Self::Metric { key, .. } => item.all_metrics.get(key).cloned().unwrap_or_default(),
@@ -160,33 +168,73 @@ fn build_export_columns(
     rows: &[HydratedProjectPaper],
     requested_columns: &[String],
 ) -> Vec<ExportColumn> {
-    let catalog_map: HashMap<String, String> = metric_catalog()
-        .into_iter()
-        .map(|m| (m.key, m.label))
+    let catalog = metric_catalog();
+    let catalog_map: HashMap<String, String> = catalog
+        .iter()
+        .map(|m| (m.key.clone(), m.label.clone()))
         .collect();
 
     let mut all_cols = vec![
         ExportColumn::Title,
+        ExportColumn::TitleZh,
         ExportColumn::Authors,
         ExportColumn::Journal,
         ExportColumn::PublicationYear,
         ExportColumn::Doi,
         ExportColumn::Pmid,
         ExportColumn::AbstractText,
+        ExportColumn::AbstractZh,
         ExportColumn::ScreeningStatus,
         ExportColumn::ScreeningNote,
     ];
 
-    // Dynamic EasyScholar metrics in project's configured order
-    for key in selected_metrics {
-        let label = catalog_map
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.clone());
-        all_cols.push(ExportColumn::Metric {
-            key: key.clone(),
-            label,
-        });
+    // Dynamic EasyScholar metrics:
+    // 1) Include project's configured metrics (or recommended 6 when project has none & export is unfiltered)
+    // 2) Always include any `metric:<key>` explicitly requested in `requested_columns` (or all 41 on `metrics_all`),
+    //    even if `project.selected_metrics` is empty!
+    let mut seen_metric_keys = HashSet::new();
+    let base_metric_keys: Vec<String> = if !selected_metrics.is_empty() {
+        selected_metrics.to_vec()
+    } else if requested_columns.is_empty() {
+        recommended_metric_keys()
+    } else {
+        vec![]
+    };
+    for key in base_metric_keys {
+        if seen_metric_keys.insert(key.clone()) {
+            let label = catalog_map
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| key.clone());
+            all_cols.push(ExportColumn::Metric { key, label });
+        }
+    }
+
+    if requested_columns.iter().any(|c| c == "metrics_all") {
+        for m in &catalog {
+            if seen_metric_keys.insert(m.key.clone()) {
+                all_cols.push(ExportColumn::Metric {
+                    key: m.key.clone(),
+                    label: m.label.clone(),
+                });
+            }
+        }
+    } else {
+        for req in requested_columns {
+            if let Some(raw_key) = req.strip_prefix("metric:") {
+                let key = raw_key.trim();
+                if !key.is_empty() && seen_metric_keys.insert(key.to_string()) {
+                    let label = catalog_map
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_else(|| key.to_string());
+                    all_cols.push(ExportColumn::Metric {
+                        key: key.to_string(),
+                        label,
+                    });
+                }
+            }
+        }
     }
 
     // AI fallback status & raw response columns
@@ -736,6 +784,7 @@ mod tests {
                 template_id: None,
                 download_limit: Some(20),
                 selected_metrics: vec!["sciif".into(), "xdu".into()],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -821,7 +870,9 @@ mod tests {
             &mut conn,
             &proj.id,
             &pid1,
-            json!({"core_conclusion": "Human Edited Conclusion"}),
+            Some(json!({"core_conclusion": "Human Edited Conclusion"})),
+            None,
+            None,
         )
         .unwrap();
 
@@ -962,5 +1013,172 @@ mod tests {
             escape_bibtex_value(r"a\b & c_d {e}"),
             r"a\textbackslash{}b \& c\_d \{e\}"
         );
+    }
+
+    #[test]
+    fn exports_metrics_and_translations_even_when_project_selected_metrics_is_empty_with_abbr_fallback() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrations::run_migrations(&mut conn).unwrap();
+        seeds::seed_builtin_templates(&mut conn).unwrap();
+
+        // New project without explicit selected_metrics gets recommended 6 metrics by default
+        let created = projects::create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "Default Metrics Check".into(),
+                source_mode: Some("local_import".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(created.selected_metrics.len(), 6);
+        assert!(created.selected_metrics.contains(&"sciUp".to_string()));
+        assert!(created.selected_metrics.contains(&"sciif".to_string()));
+
+        // Explicitly clear selected_metrics to simulate a legacy project with selected_metrics_json = '[]'
+        let proj = projects::update_project(
+            &mut conn,
+            &created.id,
+            crate::models::UpdateProjectInput {
+                selected_metrics: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(proj.selected_metrics.is_empty());
+
+        ingest_papers_batch(
+            &mut conn,
+            &proj.id,
+            vec![PaperCandidate {
+                pmid: Some("776655".into()),
+                doi: Some("10.1038/s41591-025-7777".into()),
+                title: "Abbr Fallback Metric Paper".into(),
+                authors: vec!["Wang, Qiang".into()],
+                journal_full: Some("Nature Medicine".into()),
+                journal_abbr: Some("Nat Med".into()),
+                publication_year: Some(2025),
+                keywords: vec![],
+                abstract_text: Some("Original abstract body.".into()),
+                extra_fields: Default::default(),
+                raw_record: None,
+                source_type: "pubmed".into(),
+                source_file: None,
+            }],
+        )
+        .unwrap();
+
+        // Populate journal_metrics_cache ONLY under `journal_abbr` ("Nat Med"), NOT `journal_full`!
+        let cached = parse_easyscholar_response(
+            "Nat Med",
+            &json!({"code":200,"data":{"officialRank":{"all":{"sciif":"58.7","sciUp":"1区","xdu":"西电Top"}}}}),
+        )
+        .unwrap();
+        save_cached_journal_metrics(&conn, &cached).unwrap();
+
+        let pid1 = projects::list_project_papers(&conn, &proj.id, Default::default()).unwrap()[0]
+            .paper_id
+            .clone();
+        let aid = new_id();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, model_id, status, attempts, structured_json, title_zh, abstract_zh, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'm1', 'succeeded', 1, '{\"core_conclusion\":\"AI结论\"}', 'AI标题译文', 'AI摘要译文', ?6, ?6)",
+            params![
+                aid,
+                pid1,
+                proj.id,
+                proj.template_id.as_deref().unwrap(),
+                proj.template_version.unwrap(),
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE project_papers SET active_analysis_id = ?2 WHERE project_id = ?1 AND paper_id = ?3",
+            params![proj.id, aid, pid1],
+        )
+        .unwrap();
+        // Manually override title translation while keeping AI abstract translation
+        save_paper_analysis_edits(
+            &mut conn,
+            &proj.id,
+            &pid1,
+            None,
+            Some("人工精修标题译文".into()),
+            None,
+        )
+        .unwrap();
+
+        let dir = tempdir().unwrap();
+        let requested_cols = vec![
+            "title".into(),
+            "meta:title_zh".into(),
+            "meta:abstract_zh".into(),
+            "metric:sciUp".into(),
+            "metric:sciif".into(),
+            "metric:xdu".into(),
+        ];
+
+        // 1. Excel export
+        let xlsx_path = dir.path().join("metrics_empty_proj.xlsx");
+        export_project_papers(
+            &conn,
+            &ExportProjectPapersRequest {
+                project_id: proj.id.clone(),
+                format: "xlsx".into(),
+                scope: "all".into(),
+                filter: None,
+                selected_paper_ids: vec![],
+                columns: requested_cols.clone(),
+                output_path: xlsx_path.to_string_lossy().to_string(),
+            },
+        )
+        .unwrap();
+
+        let mut wb = open_workbook_auto(&xlsx_path).unwrap();
+        let range = wb.worksheet_range("分析结果").unwrap();
+        let xlsx_text: String = range
+            .rows()
+            .flat_map(|r| r.iter().map(|c| c.to_string()))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(xlsx_text.contains("标题翻译"));
+        assert!(xlsx_text.contains("摘要翻译"));
+        assert!(xlsx_text.contains("人工精修标题译文"));
+        assert!(xlsx_text.contains("AI摘要译文"));
+        assert!(xlsx_text.contains("中科院升级版大类"));
+        assert!(xlsx_text.contains("1区"));
+        assert!(xlsx_text.contains("SCI 影响因子 (IF)"));
+        assert!(xlsx_text.contains("58.7"));
+        assert!(xlsx_text.contains("西安电子科技大学"));
+        assert!(xlsx_text.contains("西电Top"));
+
+        // 2. CSV export
+        let csv_path = dir.path().join("metrics_empty_proj.csv");
+        export_project_papers(
+            &conn,
+            &ExportProjectPapersRequest {
+                project_id: proj.id,
+                format: "csv".into(),
+                scope: "all".into(),
+                filter: None,
+                selected_paper_ids: vec![],
+                columns: requested_cols,
+                output_path: csv_path.to_string_lossy().to_string(),
+            },
+        )
+        .unwrap();
+        let csv_bytes = std::fs::read(&csv_path).unwrap();
+        let csv_text = std::str::from_utf8(&csv_bytes[3..]).unwrap();
+        assert!(csv_text.contains("标题翻译"));
+        assert!(csv_text.contains("摘要翻译"));
+        assert!(csv_text.contains("人工精修标题译文"));
+        assert!(csv_text.contains("AI摘要译文"));
+        assert!(csv_text.contains("中科院升级版大类"));
+        assert!(csv_text.contains("1区"));
+        assert!(csv_text.contains("58.7"));
+        assert!(csv_text.contains("西电Top"));
     }
 }

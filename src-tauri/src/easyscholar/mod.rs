@@ -518,6 +518,8 @@ pub fn save_cached_journal_metrics(
 }
 
 /// Returns paper_id -> JournalMetricsDto for all papers in a project that have cached metrics.
+/// Uses dual-key lookup: tries `normalize_journal_name(journal_full)` first, and if not found,
+/// falls back to `normalize_journal_name(journal_abbr)` to maximize cache hits across sources.
 pub fn get_project_journal_metrics_map(
     conn: &Connection,
     project_id: &str,
@@ -537,27 +539,42 @@ pub fn get_project_journal_metrics_map(
     drop(stmt);
 
     let mut cache_by_norm: HashMap<String, Option<JournalMetricsDto>> = HashMap::new();
+    let mut lookup = |norm: &str| -> AppResult<Option<JournalMetricsDto>> {
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        if !cache_by_norm.contains_key(norm) {
+            let loaded = load_cached_journal_metrics(conn, norm)?;
+            cache_by_norm.insert(norm.to_string(), loaded);
+        }
+        Ok(cache_by_norm.get(norm).and_then(|v| v.clone()))
+    };
+
     let mut out = HashMap::new();
 
     for (paper_id, j_full, j_abbr) in papers {
-        let preferred = j_full
+        let full_norm = j_full
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| j_abbr.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-        let Some(j_name) = preferred else {
-            continue;
-        };
-        let norm = normalize_journal_name(j_name);
-        if norm.is_empty() {
-            continue;
+            .map(normalize_journal_name)
+            .filter(|s| !s.is_empty());
+        let abbr_norm = j_abbr
+            .as_deref()
+            .map(normalize_journal_name)
+            .filter(|s| !s.is_empty());
+
+        let mut hit = None;
+        if let Some(ref nf) = full_norm {
+            hit = lookup(nf)?;
         }
-        if !cache_by_norm.contains_key(&norm) {
-            let loaded = load_cached_journal_metrics(conn, &norm)?;
-            cache_by_norm.insert(norm.clone(), loaded);
+        if hit.is_none() {
+            if let Some(ref na) = abbr_norm {
+                if full_norm.as_deref() != Some(na.as_str()) {
+                    hit = lookup(na)?;
+                }
+            }
         }
-        if let Some(Some(dto)) = cache_by_norm.get(&norm) {
-            out.insert(paper_id, dto.clone());
+        if let Some(dto) = hit {
+            out.insert(paper_id, dto);
         }
     }
 
@@ -602,11 +619,51 @@ pub fn collect_project_unique_journals(
 }
 
 pub fn count_uncached_project_journals(conn: &Connection, project_id: &str) -> AppResult<usize> {
-    let journals = collect_project_unique_journals(conn, project_id)?;
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT pa.journal_full, pa.journal_abbr
+        FROM project_papers pp
+        INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
+        WHERE pp.project_id = ?1 AND pp.deleted_at IS NULL
+        "#,
+    )?;
+    let rows: Vec<(Option<String>, Option<String>)> = stmt
+        .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut seen_primary = HashSet::new();
     let mut uncached = 0usize;
-    for (norm, _) in journals {
-        let cached = load_cached_journal_metrics(conn, &norm)?;
-        if cached.is_none_or(|c| c.is_expired) {
+    for (j_full, j_abbr) in rows {
+        let full_norm = j_full
+            .as_deref()
+            .map(normalize_journal_name)
+            .filter(|s| !s.is_empty());
+        let abbr_norm = j_abbr
+            .as_deref()
+            .map(normalize_journal_name)
+            .filter(|s| !s.is_empty());
+        let Some(primary) = full_norm.as_deref().or(abbr_norm.as_deref()) else {
+            continue;
+        };
+        if !seen_primary.insert(primary.to_string()) {
+            continue;
+        }
+        let full_ok = match &full_norm {
+            Some(nf) => load_cached_journal_metrics(conn, nf)?.is_some_and(|c| !c.is_expired),
+            None => false,
+        };
+        let abbr_ok = if full_ok {
+            true
+        } else {
+            match &abbr_norm {
+                Some(na) if full_norm.as_deref() != Some(na.as_str()) => {
+                    load_cached_journal_metrics(conn, na)?.is_some_and(|c| !c.is_expired)
+                }
+                _ => false,
+            }
+        };
+        if !full_ok && !abbr_ok {
             uncached += 1;
         }
     }
@@ -883,6 +940,7 @@ mod tests {
                         template_id: None,
                         download_limit: Some(20),
                         selected_metrics: vec!["sciif".into(), "xdu".into()],
+                        ..Default::default()
                     },
                 )
             })

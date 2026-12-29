@@ -20,6 +20,7 @@ const baseSettings: AppSettings = {
   defaultTimeoutSecs: 90,
   defaultDownloadLimit: 20,
   disableThinkingForReasoningModels: true,
+  includeTranslationInAnalysis: true,
   theme: "system",
   language: "zh-CN",
   onboardingCompleted: false,

@@ -357,17 +357,66 @@ pub async fn fetch_pubmed_xml_batch(
     parse_efetch_xml(&xml)
 }
 
+const MAX_EFETCH_XML_BYTES: usize = 50 * 1024 * 1024;
+const MAX_EFETCH_XML_NODES: u32 = 500_000;
+
+/// Normalizes UTF-8 BOM and non-standard `<!doctype` casing in the XML prolog
+/// so `roxmltree` can parse real-world NCBI `efetch` XML responses reliably.
+fn preprocess_efetch_xml(xml: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
+    // Only inspect the prolog header (first 2 KiB) for case-variant `<!doctype`
+    let probe_len = trimmed
+        .char_indices()
+        .take_while(|(idx, _)| *idx < 2048)
+        .last()
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(trimmed.len());
+    let probe = &trimmed[..probe_len];
+    let probe_lower = probe.to_ascii_lowercase();
+    if let Some(pos) = probe_lower.find("<!doctype") {
+        if &probe[pos..pos + 9] != "<!DOCTYPE" {
+            let mut normalized = String::with_capacity(trimmed.len());
+            normalized.push_str(&trimmed[..pos]);
+            normalized.push_str("<!DOCTYPE");
+            normalized.push_str(&trimmed[pos + 9..]);
+            return std::borrow::Cow::Owned(normalized);
+        }
+    }
+    std::borrow::Cow::Borrowed(trimmed)
+}
+
 pub fn parse_efetch_xml(xml: &str) -> AppResult<Vec<PaperCandidate>> {
-    let doc = roxmltree::Document::parse(xml)
+    if xml.len() > MAX_EFETCH_XML_BYTES {
+        return Err(AppError::Upstream(
+            "PubMed efetch 响应体积超出安全上限（50 MiB）".into(),
+        ));
+    }
+
+    let cleaned = preprocess_efetch_xml(xml);
+    if cleaned.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // `roxmltree` never performs network or filesystem I/O for external DTDs;
+    // enabling `allow_dtd` safely skips NCBI's standard `<!DOCTYPE PubmedArticleSet ...>`
+    // declaration while preserving entity-loop protection and bounded node limits.
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        nodes_limit: MAX_EFETCH_XML_NODES,
+    };
+    let doc = roxmltree::Document::parse_with_options(&cleaned, options)
         .map_err(|err| AppError::Upstream(format!("PubMed XML 解析失败：{err}")))?;
 
     let mut papers = Vec::new();
-    for article in doc
-        .descendants()
-        .filter(|n| n.has_tag_name("PubmedArticle"))
-    {
-        if let Some(cand) = parse_pubmed_article_node(xml, article) {
-            papers.push(cand);
+    for node in doc.descendants() {
+        if node.has_tag_name("PubmedArticle") {
+            if let Some(cand) = parse_pubmed_article_node(&cleaned, node) {
+                papers.push(cand);
+            }
+        } else if node.has_tag_name("PubmedBookArticle") {
+            if let Some(cand) = parse_pubmed_book_article_node(&cleaned, node) {
+                papers.push(cand);
+            }
         }
     }
 
@@ -381,6 +430,60 @@ pub fn parse_efetch_xml(xml: &str) -> AppResult<Vec<PaperCandidate>> {
     }
 
     Ok(papers)
+}
+
+fn parse_pubmed_book_article_node(xml: &str, book_article: roxmltree::Node) -> Option<PaperCandidate> {
+    let book_doc = child(book_article, "BookDocument")?;
+    let pmid = normalize_pmid(child(book_doc, "PMID").map(text_of).as_deref());
+    let book = child(book_doc, "Book");
+
+    let title = child(book_doc, "ArticleTitle")
+        .map(text_of)
+        .filter(|s| !s.is_empty())
+        .or_else(|| book.and_then(|b| child(b, "BookTitle")).map(text_of))
+        .unwrap_or_default();
+
+    let journal_full = book
+        .and_then(|b| child(b, "BookTitle"))
+        .map(text_of)
+        .filter(|s| !s.is_empty());
+
+    let abstract_text = parse_structured_abstract(book_doc);
+    let authors = parse_authors(book_doc);
+    let publication_year = book
+        .and_then(|b| b.descendants().find(|n| n.has_tag_name("Year")))
+        .and_then(|y| extract_year(&text_of(y)))
+        .or_else(|| {
+            book_doc
+                .descendants()
+                .find(|n| n.has_tag_name("Year"))
+                .and_then(|y| extract_year(&text_of(y)))
+        });
+    let doi = parse_doi(book_article);
+    let keywords = parse_keywords_and_mesh(book_doc);
+
+    if title.is_empty() && pmid.is_none() && doi.is_none() {
+        return None;
+    }
+
+    let range = book_article.range();
+    let raw_record = xml.get(range.start..range.end).map(str::to_string);
+
+    Some(PaperCandidate {
+        pmid,
+        doi,
+        title,
+        authors,
+        journal_full,
+        journal_abbr: None,
+        publication_year,
+        keywords,
+        abstract_text,
+        extra_fields: Map::new(),
+        raw_record,
+        source_type: "pubmed_online".into(),
+        source_file: None,
+    })
 }
 
 fn parse_pubmed_article_node(xml: &str, article: roxmltree::Node) -> Option<PaperCandidate> {
@@ -716,6 +819,66 @@ mod tests {
         assert_eq!(p.extra_fields.get("issn").and_then(Value::as_str), Some("1546-170X"));
         assert_eq!(p.extra_fields.get("volume").and_then(Value::as_str), Some("30"));
         assert_eq!(p.extra_fields.get("pages").and_then(Value::as_str), Some("1500-1512"));
+    }
+
+    #[test]
+    fn parses_real_ncbi_efetch_xml_with_doctype_book_article_and_empty_set() {
+        let ncbi_xml = r#"<?xml version="1.0" ?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID Version="1">40012345</PMID>
+      <Article>
+        <Journal>
+          <JournalIssue><PubDate><Year>2025</Year></PubDate></JournalIssue>
+          <Title>The Lancet Oncology</Title>
+          <ISOAbbreviation>Lancet Oncol</ISOAbbreviation>
+        </Journal>
+        <ArticleTitle>Real NCBI DTD Regression Test</ArticleTitle>
+        <Abstract><AbstractText>Confirmed parsing with external DTD header.</AbstractText></Abstract>
+      </Article>
+    </MedlineCitation>
+    <PubmedData>
+      <ArticleIdList>
+        <ArticleId IdType="doi">10.1016/S1470-2045(25)00001-1</ArticleId>
+      </ArticleIdList>
+    </PubmedData>
+  </PubmedArticle>
+  <PubmedBookArticle>
+    <BookDocument>
+      <PMID Version="1">40099999</PMID>
+      <Book>
+        <BookTitle>StatPearls</BookTitle>
+        <PubDate><Year>2025</Year></PubDate>
+      </Book>
+      <ArticleTitle>Precision Immunotherapy Chapter</ArticleTitle>
+      <AuthorList>
+        <Author><LastName>Chen</LastName><ForeName>Li</ForeName></Author>
+      </AuthorList>
+      <Abstract><AbstractText>Book chapter summary.</AbstractText></Abstract>
+    </BookDocument>
+  </PubmedBookArticle>
+</PubmedArticleSet>"#;
+
+        let papers = parse_efetch_xml(ncbi_xml).unwrap();
+        assert_eq!(papers.len(), 2);
+        assert_eq!(papers[0].pmid.as_deref(), Some("40012345"));
+        assert_eq!(papers[0].title, "Real NCBI DTD Regression Test");
+        assert_eq!(papers[0].journal_full.as_deref(), Some("The Lancet Oncology"));
+        assert_eq!(papers[1].pmid.as_deref(), Some("40099999"));
+        assert_eq!(papers[1].title, "Precision Immunotherapy Chapter");
+        assert_eq!(papers[1].journal_full.as_deref(), Some("StatPearls"));
+        assert_eq!(papers[1].authors, vec!["Li Chen"]);
+
+        // Case-variant lowercase <!doctype + UTF-8 BOM + empty <PubmedArticleSet/>
+        let empty_xml = "\u{feff}<?xml version=\"1.0\" ?>\n<!doctype PubmedArticleSet PUBLIC \"-//NLM//DTD PubMedArticle, 1st January 2025//EN\" \"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd\">\n<PubmedArticleSet/>";
+        assert!(parse_efetch_xml(empty_xml).unwrap().is_empty());
+
+        // eFetchResult error envelope
+        let err_xml = r#"<?xml version="1.0" encoding="UTF-8"?><eFetchResult><ERROR>Invalid WebEnv</ERROR></eFetchResult>"#;
+        let err = parse_efetch_xml(err_xml).unwrap_err();
+        assert!(err.to_string().contains("Invalid WebEnv"));
     }
 
     #[tokio::test]

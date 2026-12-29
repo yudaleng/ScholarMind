@@ -95,6 +95,7 @@ export function WorkspacePage() {
     savePaperEdits,
     resetPaperEdits,
     removePapersFromActiveProject,
+    refreshJournalMetrics,
     applyBatchSnapshot,
   } = useProjectStore();
   const { pushToast } = useToast();
@@ -284,10 +285,12 @@ export function WorkspacePage() {
 
   const handleSavePaperEdits = async (
     paperId: string,
-    editedJson: Record<string, unknown>,
+    editedJson?: Record<string, unknown> | null,
+    editedTitleZh?: string | null,
+    editedAbstractZh?: string | null,
   ) => {
     try {
-      await savePaperEdits(paperId, editedJson);
+      await savePaperEdits(paperId, editedJson, editedTitleZh, editedAbstractZh);
       pushToast({
         title: "人工修订已保存（本项目独立副本）",
         variant: "success",
@@ -624,6 +627,10 @@ export function WorkspacePage() {
           initialScope={exportInitialScope}
           metricCatalog={metricCatalog}
           boundTemplate={boundTemplate}
+          journalMetrics={journalMetrics}
+          hasEasyscholarKey={settings.hasEasyscholarKey}
+          onRefreshJournalMetrics={() => refreshJournalMetrics(project.id)}
+          onOpenEasyScholarSettings={() => openSettingsTab("datasources")}
         />
       </div>
     );

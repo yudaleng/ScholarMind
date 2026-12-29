@@ -15,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::batch::clients::{ChatCompletionRequest, LlmCallError, LlmChatClient};
 use crate::batch::parsing::{
-    build_paper_analysis_input, estimate_cost, estimate_tokens, parse_three_tier_json,
-    PaperInputFields,
+    build_paper_analysis_input_with_translation, estimate_cost, estimate_tokens,
+    extract_translation_fields, parse_three_tier_json, PaperInputFields,
 };
 use crate::db::{new_id, now_ms, repo, Database};
 use crate::easyscholar::{
@@ -30,7 +30,7 @@ use crate::models::{
     BatchProgressSnapshot, BatchReadinessCheck, FailureReasonCount, ModelPricing,
 };
 use crate::projects;
-use crate::templates::{self, build_system_prompt};
+use crate::templates::{self, build_system_prompt_with_options};
 
 pub const BATCH_PROGRESS_EVENT: &str = "batch://progress";
 pub const BATCH_LOG_EVENT: &str = "batch://log";
@@ -320,21 +320,23 @@ fn find_cross_project_succeeded_analysis(
     paper_id: &str,
     template_id: &str,
     template_version: i64,
-) -> AppResult<Option<String>> {
+) -> AppResult<Option<(String, bool)>> {
     conn.query_row(
         r#"
-        SELECT id
+        SELECT
+            id,
+            CASE WHEN title_zh IS NOT NULL OR abstract_zh IS NOT NULL THEN 1 ELSE 0 END AS has_trans
         FROM analysis_results
         WHERE paper_id = ?1
           AND template_id = ?2
           AND template_version = ?3
           AND status = 'succeeded'
           AND deleted_at IS NULL
-        ORDER BY updated_at DESC
+        ORDER BY has_trans DESC, updated_at DESC
         LIMIT 1
         "#,
         params![paper_id, template_id, template_version],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
     )
     .optional()
     .map_err(Into::into)
@@ -412,6 +414,12 @@ pub fn prepare_batch_analysis(
         },
     });
 
+    let include_translation = options
+        .include_translation
+        .unwrap_or(project.include_translation);
+    let rerun_missing_translation =
+        include_translation && options.rerun_missing_translation.unwrap_or(false);
+
     // Scan project papers for status breakdown & token estimation
     let mut stmt = conn.prepare(
         r#"
@@ -429,7 +437,9 @@ pub fn prepare_batch_analysis(
             pp.reused_from_cache,
             ar.status,
             ar.template_id,
-            ar.template_version
+            ar.template_version,
+            ar.title_zh,
+            ar.abstract_zh
         FROM project_papers pp
         INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
         LEFT JOIN analysis_results ar ON ar.id = pp.active_analysis_id AND ar.deleted_at IS NULL
@@ -440,12 +450,13 @@ pub fn prepare_batch_analysis(
     let system_prompt_tokens = template
         .as_ref()
         .map(|t| {
-            let (sys, _) = build_system_prompt(
+            let (sys, _) = build_system_prompt_with_options(
                 &t.name,
                 t.version,
                 &t.output_language,
                 &t.fields,
                 t.custom_instructions.as_deref(),
+                include_translation,
             );
             estimate_tokens(&sys)
         })
@@ -456,6 +467,7 @@ pub fn prepare_batch_analysis(
     let mut cross_project_cache_hits = 0usize;
     let mut unknown_billed_skipped = 0usize;
     let mut pending_to_run = 0usize;
+    let mut missing_translation_count = 0usize;
     let mut estimated_prompt_tokens = 0u64;
     let mut estimated_completion_tokens = 0u64;
 
@@ -475,6 +487,8 @@ pub fn prepare_batch_analysis(
             r.get::<_, Option<String>>(11)?,
             r.get::<_, Option<String>>(12)?,
             r.get::<_, Option<i64>>(13)?,
+            r.get::<_, Option<String>>(14)?,
+            r.get::<_, Option<String>>(15)?,
         ))
     })?;
 
@@ -494,6 +508,8 @@ pub fn prepare_batch_analysis(
             ar_status,
             ar_tpl_id,
             ar_tpl_ver,
+            ar_title_zh,
+            ar_abstract_zh,
         ) = row?;
 
         total_papers += 1;
@@ -502,13 +518,22 @@ pub fn prepare_batch_analysis(
             ar_tpl_id.as_deref() == Some(t.id.as_str()) && ar_tpl_ver == Some(t.version)
         });
 
+        let has_existing_translation =
+            ar_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || ar_abstract_zh.as_deref().is_some_and(|s| !s.trim().is_empty());
+
         if same_template && ar_status.as_deref() == Some("succeeded") {
-            if reused_flag {
-                cross_project_cache_hits += 1;
-            } else {
-                already_succeeded += 1;
+            if !has_existing_translation {
+                missing_translation_count += 1;
             }
-            continue;
+            if !(rerun_missing_translation && !has_existing_translation) {
+                if reused_flag {
+                    cross_project_cache_hits += 1;
+                } else {
+                    already_succeeded += 1;
+                }
+                continue;
+            }
         }
 
         if same_template && ar_status.as_deref() == Some("unknown_billed") {
@@ -517,10 +542,19 @@ pub fn prepare_batch_analysis(
         }
 
         // Check if another project already has a succeeded analysis for this (paper, template, version)
-        if let Some(t) = &template {
-            if find_cross_project_succeeded_analysis(conn, &paper_id, &t.id, t.version)?.is_some() {
-                cross_project_cache_hits += 1;
-                continue;
+        if !(same_template && ar_status.as_deref() == Some("succeeded")) {
+            if let Some(t) = &template {
+                if let Some((_, cache_has_trans)) =
+                    find_cross_project_succeeded_analysis(conn, &paper_id, &t.id, t.version)?
+                {
+                    if !cache_has_trans {
+                        missing_translation_count += 1;
+                    }
+                    if !(rerun_missing_translation && !cache_has_trans) {
+                        cross_project_cache_hits += 1;
+                        continue;
+                    }
+                }
             }
         }
 
@@ -528,20 +562,33 @@ pub fn prepare_batch_analysis(
         let authors: Vec<String> = serde_json::from_str(&authors_json).unwrap_or_default();
         let keywords: Vec<String> = serde_json::from_str(&kw_json).unwrap_or_default();
         let journal = j_full.as_deref().or(j_abbr.as_deref());
-        let user_tokens = build_paper_analysis_input(&PaperInputFields {
-            title: &title,
-            authors: &authors,
-            journal,
-            publication_year: pub_year,
-            keywords: &keywords,
-            doi: doi.as_deref(),
-            abstract_text: abs_text.as_deref(),
-        })
+        let user_tokens = build_paper_analysis_input_with_translation(
+            &PaperInputFields {
+                title: &title,
+                authors: &authors,
+                journal,
+                publication_year: pub_year,
+                keywords: &keywords,
+                doi: doi.as_deref(),
+                abstract_text: abs_text.as_deref(),
+            },
+            include_translation,
+        )
         .map(|(txt, _)| estimate_tokens(&txt))
         .unwrap_or(100);
 
         estimated_prompt_tokens += system_prompt_tokens + user_tokens;
-        estimated_completion_tokens += 450;
+        let translation_output_tokens = if include_translation {
+            let title_tok = estimate_tokens(&title);
+            let abs_tok = abs_text
+                .as_deref()
+                .map(estimate_tokens)
+                .unwrap_or(0);
+            (((title_tok + abs_tok) as f64) * 1.25).ceil() as u64
+        } else {
+            0
+        };
+        estimated_completion_tokens += 450 + translation_output_tokens;
     }
 
     let pricing = resolve_model_pricing(provider_rec.as_ref(), model_id.as_deref());
@@ -583,6 +630,8 @@ pub fn prepare_batch_analysis(
             .clamp(15, 600),
         has_easyscholar_key,
         selected_metrics_count: project.selected_metrics.len(),
+        include_translation,
+        missing_translation_count,
         can_start,
         checks,
     })
@@ -631,6 +680,8 @@ pub struct BatchRunConfig {
     pub timeout_secs: u64,
     pub include_easyscholar: bool,
     pub disable_thinking: bool,
+    pub include_translation: bool,
+    pub rerun_missing_translation: bool,
     pub provider_id: String,
     pub provider_preset: String,
     pub base_url: String,
@@ -730,14 +781,23 @@ async fn execute_batch_pipeline_inner(
         })
         .await?;
 
-    // Mark project running
+    // Mark project running & remember per-project translation preference
     {
         let pid_start = project_id.clone();
+        let inc_trans = config.include_translation;
+        let persist_toggle = !matches!(config.mode, BatchTargetMode::ForceSinglePaper(_));
         db.run(move |conn| {
-            conn.execute(
-                "UPDATE projects SET status = 'running', pause_reason = NULL, updated_at = ?2 WHERE id = ?1",
-                params![pid_start, now_ms()],
-            )?;
+            if persist_toggle {
+                conn.execute(
+                    "UPDATE projects SET status = 'running', pause_reason = NULL, include_translation = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![pid_start, i64::from(inc_trans), now_ms()],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE projects SET status = 'running', pause_reason = NULL, updated_at = ?2 WHERE id = ?1",
+                    params![pid_start, now_ms()],
+                )?;
+            }
             Ok(())
         })
         .await?;
@@ -826,10 +886,18 @@ async fn execute_batch_pipeline_inner(
     let tpl_id = template.id.clone();
     let tpl_ver = template.version;
     let mode_clone = config.mode.clone();
+    let rerun_missing_trans = config.include_translation && config.rerun_missing_translation;
 
     let (queue, newly_cached_count) = db
         .run(move |conn| {
-            select_and_bind_target_queue(conn, &pid_queue, &tpl_id, tpl_ver, &mode_clone)
+            select_and_bind_target_queue(
+                conn,
+                &pid_queue,
+                &tpl_id,
+                tpl_ver,
+                &mode_clone,
+                rerun_missing_trans,
+            )
         })
         .await?;
 
@@ -877,12 +945,13 @@ async fn execute_batch_pipeline_inner(
         return Ok(final_snap);
     }
 
-    let (system_prompt, _) = build_system_prompt(
+    let (system_prompt, _) = build_system_prompt_with_options(
         &template.name,
         template.version,
         &template.output_language,
         &template.fields,
         template.custom_instructions.as_deref(),
+        config.include_translation,
     );
 
     let entry = runtime.push_log(
@@ -890,8 +959,17 @@ async fn execute_batch_pipeline_inner(
         "info",
         "analysis",
         format!(
-            "阶段二开始：待调用模型 {} 篇，并发数 {}，模型 {}（模板 {} v{}）",
-            queue_len, config.concurrency, config.model_id, template.name, template.version
+            "阶段二开始：待调用模型 {} 篇，并发数 {}，模型 {}（模板 {} v{}{}）",
+            queue_len,
+            config.concurrency,
+            config.model_id,
+            template.name,
+            template.version,
+            if config.include_translation {
+                " · 同步中译标题与摘要"
+            } else {
+                ""
+            }
         ),
     );
     sink.emit_log(&project_id, &entry);
@@ -940,6 +1018,8 @@ async fn execute_batch_pipeline_inner(
         let pricing_c = config.model_pricing.clone();
         let timeout_secs = config.timeout_secs;
         let disable_thinking = config.disable_thinking;
+        let include_translation = config.include_translation;
+        let max_tokens: u32 = if include_translation { 4096 } else { 2000 };
         let base_backoff_ms = config.base_backoff_ms;
 
         let handle = tokio::spawn(async move {
@@ -949,15 +1029,22 @@ async fn execute_batch_pipeline_inner(
             }
 
             let paper_title = paper.title.clone();
-            let input_pair = build_paper_analysis_input(&PaperInputFields {
-                title: &paper.title,
-                authors: &paper.authors,
-                journal: paper.journal.as_deref(),
-                publication_year: paper.publication_year,
-                keywords: &paper.keywords,
-                doi: paper.doi.as_deref(),
-                abstract_text: paper.abstract_text.as_deref(),
-            });
+            let has_abstract = paper
+                .abstract_text
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let input_pair = build_paper_analysis_input_with_translation(
+                &PaperInputFields {
+                    title: &paper.title,
+                    authors: &paper.authors,
+                    journal: paper.journal.as_deref(),
+                    publication_year: paper.publication_year,
+                    keywords: &paper.keywords,
+                    doi: paper.doi.as_deref(),
+                    abstract_text: paper.abstract_text.as_deref(),
+                },
+                include_translation,
+            );
 
             let Some((user_prompt, used_no_abstract_fallback)) = input_pair else {
                 let aid = new_id();
@@ -1078,6 +1165,7 @@ async fn execute_batch_pipeline_inner(
                     model_id: model_id_c.clone(),
                     system_prompt: sys_prompt_c.clone(),
                     user_prompt: user_prompt.clone(),
+                    max_tokens,
                     timeout_secs,
                     disable_thinking,
                 };
@@ -1111,7 +1199,18 @@ async fn execute_batch_pipeline_inner(
 
                 match outcome {
                     Ok(success) => {
-                        let parsed = parse_three_tier_json(&success.content);
+                        let mut parsed = parse_three_tier_json(&success.content);
+                        let (title_zh, abstract_zh) = match parsed.structured.as_mut() {
+                            Some(map) => {
+                                let extracted = extract_translation_fields(map, has_abstract);
+                                if include_translation {
+                                    extracted
+                                } else {
+                                    (None, None)
+                                }
+                            }
+                            None => (None, None),
+                        };
                         let p_tok = if success.prompt_tokens > 0 {
                             success.prompt_tokens
                         } else {
@@ -1130,7 +1229,7 @@ async fn execute_batch_pipeline_inner(
                             .and_then(|m| serde_json::to_string(m).ok());
                         let parse_warn = parsed.parse_warning.clone();
 
-                        // Single SQLite transaction: save analysis_results + bind project_papers + update project token/cost totals!
+                        // Single SQLite transaction: save analysis_results (with translations) + bind project_papers + update project token/cost totals!
                         let aid = analysis_id.clone();
                         let pp_id = paper.project_paper_id.clone();
                         let pid_tx = pid_c.clone();
@@ -1147,13 +1246,15 @@ async fn execute_batch_pipeline_inner(
                                         attempts = ?2,
                                         raw_response = ?3,
                                         structured_json = ?4,
-                                        prompt_tokens = ?5,
-                                        completion_tokens = ?6,
-                                        estimated_cost_usd = ?7,
+                                        title_zh = ?5,
+                                        abstract_zh = ?6,
+                                        prompt_tokens = ?7,
+                                        completion_tokens = ?8,
+                                        estimated_cost_usd = ?9,
                                         error_code = NULL,
-                                        error_message = ?8,
+                                        error_message = ?10,
                                         next_retry_at = NULL,
-                                        updated_at = ?9
+                                        updated_at = ?11
                                     WHERE id = ?1
                                     "#,
                                     params![
@@ -1161,6 +1262,8 @@ async fn execute_batch_pipeline_inner(
                                         att,
                                         raw_resp,
                                         structured_str,
+                                        title_zh,
+                                        abstract_zh,
                                         p_tok as i64,
                                         c_tok as i64,
                                         cost_val,
@@ -1565,6 +1668,7 @@ fn select_and_bind_target_queue(
     template_id: &str,
     template_version: i64,
     mode: &BatchTargetMode,
+    rerun_missing_translation: bool,
 ) -> AppResult<(Vec<QueuedPaperRow>, usize)> {
     let tx = conn.transaction()?;
     let now = now_ms();
@@ -1584,7 +1688,9 @@ fn select_and_bind_target_queue(
             pa.abstract_text,
             ar.status,
             ar.template_id,
-            ar.template_version
+            ar.template_version,
+            ar.title_zh,
+            ar.abstract_zh
         FROM project_papers pp
         INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
         LEFT JOIN analysis_results ar ON ar.id = pp.active_analysis_id AND ar.deleted_at IS NULL
@@ -1599,6 +1705,10 @@ fn select_and_bind_target_queue(
             let kw_json: String = r.get(7)?;
             let j_full: Option<String> = r.get(4)?;
             let j_abbr: Option<String> = r.get(5)?;
+            let ar_title_zh: Option<String> = r.get(13)?;
+            let ar_abstract_zh: Option<String> = r.get(14)?;
+            let has_trans = ar_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || ar_abstract_zh.as_deref().is_some_and(|s| !s.trim().is_empty());
             Ok((
                 QueuedPaperRow {
                     project_paper_id: r.get(0)?,
@@ -1614,6 +1724,7 @@ fn select_and_bind_target_queue(
                 r.get::<_, Option<String>>(10)?,
                 r.get::<_, Option<String>>(11)?,
                 r.get::<_, Option<i64>>(12)?,
+                has_trans,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1622,7 +1733,7 @@ fn select_and_bind_target_queue(
     let mut queue = Vec::new();
     let mut newly_cached = 0usize;
 
-    for (row, ar_status, ar_tpl_id, ar_tpl_ver) in rows {
+    for (row, ar_status, ar_tpl_id, ar_tpl_ver, has_trans) in rows {
         let same_tpl =
             ar_tpl_id.as_deref() == Some(template_id) && ar_tpl_ver == Some(template_version);
 
@@ -1643,29 +1754,32 @@ fn select_and_bind_target_queue(
                 }
             }
             BatchTargetMode::PendingOnly => {
-                // Never silently re-run succeeded or unknown_billed papers!
-                if same_tpl
-                    && matches!(
-                        ar_status.as_deref(),
-                        Some("succeeded") | Some("unknown_billed")
-                    )
-                {
+                // Never silently re-run unknown_billed papers!
+                if same_tpl && ar_status.as_deref() == Some("unknown_billed") {
+                    continue;
+                }
+                if same_tpl && ar_status.as_deref() == Some("succeeded") {
+                    if rerun_missing_translation && !has_trans {
+                        queue.push(row);
+                    }
                     continue;
                 }
 
-                // Auto-bind cross-project same-template succeeded cache
-                if let Some(cached_id) = find_cross_project_succeeded_analysis(
+                // Auto-bind cross-project same-template succeeded cache (preferring translated rows)
+                if let Some((cached_id, cache_has_trans)) = find_cross_project_succeeded_analysis(
                     &tx,
                     &row.paper_id,
                     template_id,
                     template_version,
                 )? {
-                    tx.execute(
-                        "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 1, updated_at = ?3 WHERE id = ?1",
-                        params![row.project_paper_id, cached_id, now],
-                    )?;
-                    newly_cached += 1;
-                    continue;
+                    if !(rerun_missing_translation && !cache_has_trans) {
+                        tx.execute(
+                            "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 1, updated_at = ?3 WHERE id = ?1",
+                            params![row.project_paper_id, cached_id, now],
+                        )?;
+                        newly_cached += 1;
+                        continue;
+                    }
                 }
 
                 queue.push(row);
@@ -1829,6 +1943,7 @@ pub fn get_paper_analysis_detail(
             id, paper_id, project_id, template_id, template_version,
             provider_id, model_id, status, attempts,
             raw_response, structured_json, edited_json,
+            title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
             prompt_tokens, completion_tokens, estimated_cost_usd,
             error_code, error_message, updated_at
         FROM analysis_results
@@ -1838,6 +1953,12 @@ pub fn get_paper_analysis_detail(
         |r| {
             let structured_str: Option<String> = r.get(10)?;
             let edited_str: Option<String> = r.get(11)?;
+            let ai_title_zh: Option<String> = r.get(12)?;
+            let ai_abstract_zh: Option<String> = r.get(13)?;
+            let edited_title_zh: Option<String> = r.get(14)?;
+            let edited_abstract_zh: Option<String> = r.get(15)?;
+            let title_zh = edited_title_zh.clone().or_else(|| ai_title_zh.clone());
+            let abstract_zh = edited_abstract_zh.clone().or_else(|| ai_abstract_zh.clone());
             Ok(AnalysisDetailDto {
                 id: r.get(0)?,
                 paper_id: r.get(1)?,
@@ -1851,12 +1972,18 @@ pub fn get_paper_analysis_detail(
                 raw_response: r.get(9)?,
                 structured_json: structured_str.and_then(|s| serde_json::from_str(&s).ok()),
                 edited_json: edited_str.and_then(|s| serde_json::from_str(&s).ok()),
-                prompt_tokens: r.get(12)?,
-                completion_tokens: r.get(13)?,
-                estimated_cost_usd: r.get(14)?,
-                error_code: r.get(15)?,
-                error_message: r.get(16)?,
-                updated_at: r.get(17)?,
+                title_zh,
+                abstract_zh,
+                ai_title_zh,
+                ai_abstract_zh,
+                edited_title_zh,
+                edited_abstract_zh,
+                prompt_tokens: r.get(16)?,
+                completion_tokens: r.get(17)?,
+                estimated_cost_usd: r.get(18)?,
+                error_code: r.get(19)?,
+                error_message: r.get(20)?,
+                updated_at: r.get(21)?,
             })
         },
     )
@@ -1934,6 +2061,7 @@ mod tests {
                         template_id: None,
                         download_limit: Some(20),
                         selected_metrics: vec!["sciif".into()],
+                        ..Default::default()
                     },
                 )
             })
@@ -1972,6 +2100,8 @@ mod tests {
             timeout_secs: 30,
             include_easyscholar: false,
             disable_thinking: true,
+            include_translation: true,
+            rerun_missing_translation: false,
             provider_id: "prov-mock".into(),
             provider_preset: "siliconflow".into(),
             base_url: "https://api.siliconflow.cn/v1".into(),
@@ -2414,5 +2544,158 @@ mod tests {
         assert_eq!(llm.call_count(), 1);
         assert_eq!(snap.succeeded_count, 2);
         assert_eq!(snap.unknown_billed_count, 1);
+    }
+
+    #[tokio::test]
+    async fn joint_translation_and_analysis_extracts_cleanly_enforces_max_tokens_and_null_without_abstract() {
+        let db = Database::open_in_memory().unwrap();
+        let pid = create_project_with_papers(
+            &db,
+            "Joint Translation Test",
+            vec![
+                sample_paper(
+                    "601",
+                    "Deep Learning in Oncology",
+                    Some("We evaluated a multimodal model across 500 patients."),
+                ),
+                sample_paper("602", "Title Only Study Without Abstract", None),
+            ],
+        )
+        .await;
+
+        // Verify prepare_batch_analysis accounts for translation output tokens
+        let pid_prep = pid.clone();
+        let (prep_with, prep_without) = db
+            .run(move |conn| {
+                let with = prepare_batch_analysis(
+                    conn,
+                    &pid_prep,
+                    true,
+                    false,
+                    &BatchAnalysisOptions {
+                        include_translation: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+                let without = prepare_batch_analysis(
+                    conn,
+                    &pid_prep,
+                    true,
+                    false,
+                    &BatchAnalysisOptions {
+                        include_translation: Some(false),
+                        ..Default::default()
+                    },
+                )?;
+                Ok((with, without))
+            })
+            .await
+            .unwrap();
+        assert!(prep_with.include_translation);
+        assert!(
+            prep_with.estimated_completion_tokens > prep_without.estimated_completion_tokens,
+            "translation enabled must increase estimated completion tokens"
+        );
+
+        let llm = ScriptedLlmClient::new(Box::new(|_, req| {
+            assert!(
+                req.max_tokens >= 4096,
+                "max_tokens must be >= 4096 when translation is enabled"
+            );
+            assert!(req.system_prompt.contains("title_zh"));
+            assert!(req.system_prompt.contains("abstract_zh"));
+
+            if req.user_prompt.contains("Deep Learning in Oncology") {
+                Ok(ChatCompletionSuccess {
+                    content: r#"{
+                        "title_zh": "深度学习在肿瘤学中的应用",
+                        "abstract_zh": "我们在 500 例患者中评估了多模态模型。",
+                        "core_conclusion": "多模态模型显著提升预测精度"
+                    }"#
+                    .into(),
+                    prompt_tokens: 200,
+                    completion_tokens: 180,
+                    thinking_protected: false,
+                })
+            } else {
+                // Even if an LLM hallucinates an abstract_zh for a paper without abstract,
+                // our parser must enforce abstract_zh = None!
+                Ok(ChatCompletionSuccess {
+                    content: r#"{
+                        "title_zh": "仅含标题的无摘要研究",
+                        "abstract_zh": "不应保留的臆造摘要",
+                        "core_conclusion": null
+                    }"#
+                    .into(),
+                    prompt_tokens: 150,
+                    completion_tokens: 90,
+                    thinking_protected: false,
+                })
+            }
+        }));
+
+        let runtime = BatchRuntimeRegistry::new();
+        let snap = execute_batch_pipeline(
+            db.clone(),
+            runtime,
+            llm.clone(),
+            Arc::new(DummyEasyScholar),
+            EasyScholarRateLimiter::with_interval_ms(0),
+            Arc::new(NoopBatchEventSink),
+            base_config(&pid, "Qwen/Qwen2.5-7B-Instruct", 2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snap.succeeded_count, 2);
+
+        let pid_check = pid.clone();
+        let papers = db
+            .run(move |c| projects::list_project_papers(c, &pid_check, Default::default()))
+            .await
+            .unwrap();
+        let p_with_abs = papers
+            .iter()
+            .find(|p| p.pmid.as_deref() == Some("601"))
+            .unwrap()
+            .paper_id
+            .clone();
+        let p_no_abs = papers
+            .iter()
+            .find(|p| p.pmid.as_deref() == Some("602"))
+            .unwrap()
+            .paper_id
+            .clone();
+
+        let (pa, pb) = (pid.clone(), pid.clone());
+        let d_with = db
+            .run(move |c| get_paper_analysis_detail(c, &pa, &p_with_abs))
+            .await
+            .unwrap()
+            .unwrap();
+        let d_no = db
+            .run(move |c| get_paper_analysis_detail(c, &pb, &p_no_abs))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(d_with.title_zh.as_deref(), Some("深度学习在肿瘤学中的应用"));
+        assert_eq!(
+            d_with.abstract_zh.as_deref(),
+            Some("我们在 500 例患者中评估了多模态模型。")
+        );
+        let sj_with = d_with.structured_json.unwrap();
+        assert_eq!(sj_with["core_conclusion"], json!("多模态模型显著提升预测精度"));
+        assert!(
+            sj_with.get("title_zh").is_none() && sj_with.get("abstract_zh").is_none(),
+            "reserved translation keys must be stripped from structured_json"
+        );
+
+        assert_eq!(d_no.title_zh.as_deref(), Some("仅含标题的无摘要研究"));
+        assert!(
+            d_no.abstract_zh.is_none(),
+            "paper without abstract must have abstract_zh == None"
+        );
+        let sj_no = d_no.structured_json.unwrap();
+        assert!(sj_no.get("title_zh").is_none() && sj_no.get("abstract_zh").is_none());
     }
 }

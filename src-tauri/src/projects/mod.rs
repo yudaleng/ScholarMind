@@ -92,6 +92,7 @@ pub fn list_projects(conn: &Connection) -> AppResult<Vec<ProjectSummaryDto>> {
             p.template_version,
             t.name AS template_name,
             p.selected_metrics_json,
+            p.include_translation,
             p.status,
             p.pause_reason,
             p.created_at,
@@ -151,6 +152,7 @@ pub fn get_project_summary(conn: &Connection, project_id: &str) -> AppResult<Pro
             p.template_version,
             t.name AS template_name,
             p.selected_metrics_json,
+            p.include_translation,
             p.status,
             p.pause_reason,
             p.created_at,
@@ -207,17 +209,18 @@ fn map_project_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectS
         template_version: row.get(10)?,
         template_name: row.get(11)?,
         selected_metrics,
-        status: row.get(13)?,
-        pause_reason: row.get(14)?,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
-        paper_count: row.get(17)?,
-        analyzed_count: row.get(18)?,
-        reused_cache_count: row.get(19)?,
-        include_count: row.get(20)?,
-        exclude_count: row.get(21)?,
-        maybe_count: row.get(22)?,
-        unreviewed_count: row.get(23)?,
+        include_translation: row.get::<_, i64>(13)? != 0,
+        status: row.get(14)?,
+        pause_reason: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
+        paper_count: row.get(18)?,
+        analyzed_count: row.get(19)?,
+        reused_cache_count: row.get(20)?,
+        include_count: row.get(21)?,
+        exclude_count: row.get(22)?,
+        maybe_count: row.get(23)?,
+        unreviewed_count: row.get(24)?,
     })
 }
 
@@ -232,7 +235,17 @@ pub fn create_project(
     let source_mode = validate_source_mode(input.source_mode.as_deref().unwrap_or("pubmed_online"))?;
     let (template_id, template_version) = resolve_template(conn, input.template_id.as_deref())?;
     let download_limit = input.download_limit.unwrap_or(20).clamp(1, 5000);
-    let metrics_json = serde_json::to_string(&input.selected_metrics)?;
+    let effective_metrics = if input.selected_metrics.is_empty() {
+        crate::easyscholar::recommended_metric_keys()
+    } else {
+        input.selected_metrics
+    };
+    let metrics_json = serde_json::to_string(&effective_metrics)?;
+    let include_translation = input.include_translation.unwrap_or_else(|| {
+        crate::db::repo::load_app_settings(conn, false, false)
+            .map(|s| s.include_translation_in_analysis)
+            .unwrap_or(true)
+    });
     let id = new_id();
     let now = now_ms();
 
@@ -240,10 +253,10 @@ pub fn create_project(
         r#"
         INSERT INTO projects (
             id, name, description, source_mode, download_limit,
-            template_id, template_version, selected_metrics_json,
+            template_id, template_version, selected_metrics_json, include_translation,
             status, created_at, updated_at, deleted_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'idle', ?9, ?9, NULL)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'idle', ?10, ?10, NULL)
         "#,
         params![
             id,
@@ -254,6 +267,7 @@ pub fn create_project(
             template_id,
             template_version,
             metrics_json,
+            i64::from(include_translation),
             now,
         ],
     )?;
@@ -296,6 +310,9 @@ pub fn update_project(
             .selected_metrics
             .unwrap_or(existing.selected_metrics),
     )?;
+    let include_translation = input
+        .include_translation
+        .unwrap_or(existing.include_translation);
 
     let mut template_changed = false;
     let (template_id, template_version) = match input.template_id {
@@ -320,7 +337,8 @@ pub fn update_project(
             template_id = ?6,
             template_version = ?7,
             selected_metrics_json = ?8,
-            updated_at = ?9
+            include_translation = ?9,
+            updated_at = ?10
         WHERE id = ?1 AND deleted_at IS NULL
         "#,
         params![
@@ -332,6 +350,7 @@ pub fn update_project(
             template_id,
             template_version,
             selected_metrics_json,
+            i64::from(include_translation),
             now,
         ],
     )?;
@@ -417,9 +436,9 @@ pub fn clone_project_config(
             id, name, description, source_mode,
             query_question, ai_generated_query, executed_query,
             download_limit, template_id, template_version, selected_metrics_json,
-            status, created_at, updated_at, deleted_at
+            include_translation, status, created_at, updated_at, deleted_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'idle', ?12, ?12, NULL)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'idle', ?13, ?13, NULL)
         "#,
         params![
             id,
@@ -433,6 +452,7 @@ pub fn clone_project_config(
             src.template_id,
             src.template_version,
             metrics_json,
+            i64::from(src.include_translation),
             now,
         ],
     )?;
@@ -904,6 +924,7 @@ mod tests {
                 template_id: Some(tpl1.id.clone()),
                 download_limit: Some(25),
                 selected_metrics: vec!["sciif".into()],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1000,6 +1021,7 @@ mod tests {
                 template_id: None,
                 download_limit: Some(20),
                 selected_metrics: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1052,6 +1074,7 @@ mod tests {
                 template_id: Some(v1.id.clone()),
                 download_limit: Some(20),
                 selected_metrics: vec![],
+                ..Default::default()
             },
         )
         .unwrap();

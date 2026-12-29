@@ -40,6 +40,7 @@ const PUBLIC_SETTING_KEYS: &[&str] = &[
     "default_timeout_secs",
     "default_download_limit",
     "disable_thinking_for_reasoning_models",
+    "include_translation_in_analysis",
     "theme",
     "language",
     "onboarding_completed",
@@ -96,6 +97,10 @@ struct TemplateRow {
     updated_at: i64,
 }
 
+fn default_one() -> i64 {
+    1
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ProjectRow {
     id: String,
@@ -110,6 +115,8 @@ struct ProjectRow {
     template_id: Option<String>,
     template_version: Option<i64>,
     selected_metrics_json: String,
+    #[serde(default = "default_one")]
+    include_translation: i64,
     status: String,
     pause_reason: Option<String>,
     total_prompt_tokens: i64,
@@ -148,6 +155,14 @@ struct AnalysisRow {
     raw_response: Option<String>,
     structured_json: Option<String>,
     edited_json: Option<String>,
+    #[serde(default)]
+    title_zh: Option<String>,
+    #[serde(default)]
+    abstract_zh: Option<String>,
+    #[serde(default)]
+    edited_title_zh: Option<String>,
+    #[serde(default)]
+    edited_abstract_zh: Option<String>,
     prompt_tokens: i64,
     completion_tokens: i64,
     estimated_cost_usd: f64,
@@ -293,16 +308,15 @@ fn export_archive(
     }
     let templates_rows = query_templates(conn, single_project_id.map(|_| &template_ids))?;
 
-    let journal_norms: HashSet<String> = papers_rows
-        .iter()
-        .filter_map(|p| {
-            p.journal_full
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or(p.journal_abbr.as_deref().filter(|s| !s.trim().is_empty()))
-                .map(crate::easyscholar::normalize_journal_name)
-        })
-        .collect();
+    let mut journal_norms: HashSet<String> = HashSet::new();
+    for p in &papers_rows {
+        if let Some(jf) = p.journal_full.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            journal_norms.insert(crate::easyscholar::normalize_journal_name(jf));
+        }
+        if let Some(ja) = p.journal_abbr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            journal_norms.insert(crate::easyscholar::normalize_journal_name(ja));
+        }
+    }
     let metrics_rows = query_journal_metrics(conn, single_project_id.map(|_| &journal_norms))?;
 
     let (providers_rows, settings_rows) = if single_project_id.is_none() {
@@ -782,15 +796,16 @@ pub fn import_backup_archive(
                 id, name, description, source_mode,
                 query_question, ai_generated_query, executed_query,
                 pubmed_hit_count, download_limit, template_id, template_version,
-                selected_metrics_json, status, pause_reason,
+                selected_metrics_json, include_translation, status, pause_reason,
                 total_prompt_tokens, total_completion_tokens, estimated_cost_usd,
                 created_at, updated_at, deleted_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL)
             ON CONFLICT(id) DO UPDATE SET
                 name = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.name ELSE projects.name END,
                 description = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.description ELSE projects.description END,
                 selected_metrics_json = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.selected_metrics_json ELSE projects.selected_metrics_json END,
+                include_translation = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.include_translation ELSE projects.include_translation END,
                 template_id = COALESCE(excluded.template_id, projects.template_id),
                 template_version = COALESCE(excluded.template_version, projects.template_version),
                 updated_at = MAX(projects.updated_at, excluded.updated_at),
@@ -809,6 +824,7 @@ pub fn import_backup_archive(
                 mapped_tpl,
                 proj.template_version,
                 proj.selected_metrics_json,
+                proj.include_translation,
                 safe_status,
                 proj.pause_reason,
                 proj.total_prompt_tokens,
@@ -849,15 +865,20 @@ pub fn import_backup_archive(
                 id, paper_id, project_id, template_id, template_version,
                 provider_id, model_id, status, attempts,
                 raw_response, structured_json, edited_json,
+                title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
                 prompt_tokens, completion_tokens, estimated_cost_usd,
                 error_code, error_message, next_retry_at,
                 created_at, updated_at, deleted_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, NULL)
             ON CONFLICT(id) DO UPDATE SET
                 status = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.status ELSE analysis_results.status END,
                 structured_json = COALESCE(excluded.structured_json, analysis_results.structured_json),
                 edited_json = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.edited_json ELSE analysis_results.edited_json END,
+                title_zh = COALESCE(excluded.title_zh, analysis_results.title_zh),
+                abstract_zh = COALESCE(excluded.abstract_zh, analysis_results.abstract_zh),
+                edited_title_zh = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.edited_title_zh ELSE analysis_results.edited_title_zh END,
+                edited_abstract_zh = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.edited_abstract_zh ELSE analysis_results.edited_abstract_zh END,
                 updated_at = MAX(analysis_results.updated_at, excluded.updated_at),
                 deleted_at = NULL
             "#,
@@ -874,6 +895,10 @@ pub fn import_backup_archive(
                 a.raw_response,
                 a.structured_json,
                 a.edited_json,
+                a.title_zh,
+                a.abstract_zh,
+                a.edited_title_zh,
+                a.edited_abstract_zh,
                 a.prompt_tokens,
                 a.completion_tokens,
                 a.estimated_cost_usd,
@@ -1008,7 +1033,7 @@ fn query_projects(conn: &Connection, only_id: Option<&str>) -> AppResult<Vec<Pro
         r#"
         SELECT id, name, description, source_mode, query_question, ai_generated_query,
                executed_query, pubmed_hit_count, download_limit, template_id, template_version,
-               selected_metrics_json, status, pause_reason, total_prompt_tokens,
+               selected_metrics_json, include_translation, status, pause_reason, total_prompt_tokens,
                total_completion_tokens, estimated_cost_usd, created_at, updated_at
         FROM projects
         WHERE deleted_at IS NULL AND (?1 IS NULL OR id = ?1)
@@ -1029,13 +1054,14 @@ fn query_projects(conn: &Connection, only_id: Option<&str>) -> AppResult<Vec<Pro
             template_id: r.get(9)?,
             template_version: r.get(10)?,
             selected_metrics_json: r.get(11)?,
-            status: r.get(12)?,
-            pause_reason: r.get(13)?,
-            total_prompt_tokens: r.get(14)?,
-            total_completion_tokens: r.get(15)?,
-            estimated_cost_usd: r.get(16)?,
-            created_at: r.get(17)?,
-            updated_at: r.get(18)?,
+            include_translation: r.get(12)?,
+            status: r.get(13)?,
+            pause_reason: r.get(14)?,
+            total_prompt_tokens: r.get(15)?,
+            total_completion_tokens: r.get(16)?,
+            estimated_cost_usd: r.get(17)?,
+            created_at: r.get(18)?,
+            updated_at: r.get(19)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -1133,6 +1159,7 @@ fn query_analyses(
         SELECT id, paper_id, project_id, template_id, template_version,
                provider_id, model_id, status, attempts,
                raw_response, structured_json, edited_json,
+               title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
                prompt_tokens, completion_tokens, estimated_cost_usd,
                error_code, error_message, next_retry_at, created_at, updated_at
         FROM analysis_results
@@ -1154,14 +1181,18 @@ fn query_analyses(
             raw_response: r.get(9)?,
             structured_json: r.get(10)?,
             edited_json: r.get(11)?,
-            prompt_tokens: r.get(12)?,
-            completion_tokens: r.get(13)?,
-            estimated_cost_usd: r.get(14)?,
-            error_code: r.get(15)?,
-            error_message: r.get(16)?,
-            next_retry_at: r.get(17)?,
-            created_at: r.get(18)?,
-            updated_at: r.get(19)?,
+            title_zh: r.get(12)?,
+            abstract_zh: r.get(13)?,
+            edited_title_zh: r.get(14)?,
+            edited_abstract_zh: r.get(15)?,
+            prompt_tokens: r.get(16)?,
+            completion_tokens: r.get(17)?,
+            estimated_cost_usd: r.get(18)?,
+            error_code: r.get(19)?,
+            error_message: r.get(20)?,
+            next_retry_at: r.get(21)?,
+            created_at: r.get(22)?,
+            updated_at: r.get(23)?,
         })
     })?;
 
@@ -1383,6 +1414,7 @@ mod tests {
                 template_id: None,
                 download_limit: Some(30),
                 selected_metrics: vec!["sciif".into(), "xdu".into()],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1431,8 +1463,8 @@ mod tests {
         let now = now_ms();
         src_conn
             .execute(
-                "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, model_id, status, attempts, raw_response, structured_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'Qwen/Qwen2.5-7B-Instruct', 'succeeded', 1, 'raw-out', '{\"core_conclusion\":\"AI\"}', ?6, ?6)",
+                "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, model_id, status, attempts, raw_response, structured_json, title_zh, abstract_zh, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Qwen/Qwen2.5-7B-Instruct', 'succeeded', 1, 'raw-out', '{\"core_conclusion\":\"AI\"}', 'AI备份标题译文', 'AI备份摘要译文', ?6, ?6)",
                 params![
                     aid,
                     paper_id,
@@ -1453,7 +1485,9 @@ mod tests {
             &mut src_conn,
             &proj.id,
             &paper_id,
-            json!({"core_conclusion": "人工精修结论"}),
+            Some(json!({"core_conclusion": "人工精修结论"})),
+            Some("人工精修标题译文".into()),
+            Some("人工精修摘要译文".into()),
         )
         .unwrap();
 
@@ -1512,6 +1546,31 @@ mod tests {
                 .get("core_conclusion")
                 .map(String::as_str),
             Some("人工精修结论")
+        );
+        // Verify all 4 translation columns survived backup/restore roundtrip
+        assert_eq!(
+            restored_rows[0].ai_title_zh.as_deref(),
+            Some("AI备份标题译文")
+        );
+        assert_eq!(
+            restored_rows[0].ai_abstract_zh.as_deref(),
+            Some("AI备份摘要译文")
+        );
+        assert_eq!(
+            restored_rows[0].edited_title_zh.as_deref(),
+            Some("人工精修标题译文")
+        );
+        assert_eq!(
+            restored_rows[0].edited_abstract_zh.as_deref(),
+            Some("人工精修摘要译文")
+        );
+        assert_eq!(
+            restored_rows[0].title_zh.as_deref(),
+            Some("人工精修标题译文")
+        );
+        assert_eq!(
+            restored_rows[0].abstract_zh.as_deref(),
+            Some("人工精修摘要译文")
         );
 
         let restored_metrics = get_project_journal_metrics_map(&clean_conn, &proj.id).unwrap();
@@ -1611,5 +1670,86 @@ mod tests {
             z.finish().unwrap();
         }
         assert!(inspect_backup_archive(&bad_name_zip).is_err());
+
+        // Backward compatibility: legacy v1 backup archive without translation fields imports cleanly!
+        let legacy_v1_zip = dir.path().join("legacy_v1.scholarmind.zip");
+        {
+            let mut src_zip = ZipArchive::new(File::open(&single_zip).unwrap()).unwrap();
+            let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+            for i in 0..src_zip.len() {
+                let mut f = src_zip.by_index(i).unwrap();
+                let name = f.name().to_string();
+                if name == "manifest.json" {
+                    continue;
+                }
+                let mut data = Vec::new();
+                f.read_to_end(&mut data).unwrap();
+                if name == "analysis_results.jsonl" || name == "projects.jsonl" {
+                    let text = String::from_utf8(data).unwrap();
+                    let stripped: Vec<String> = text
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(|l| {
+                            let mut val: serde_json::Value = serde_json::from_str(l).unwrap();
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.remove("title_zh");
+                                obj.remove("abstract_zh");
+                                obj.remove("edited_title_zh");
+                                obj.remove("edited_abstract_zh");
+                                obj.remove("include_translation");
+                            }
+                            serde_json::to_string(&val).unwrap()
+                        })
+                        .collect();
+                    data = format!("{}\n", stripped.join("\n")).into_bytes();
+                }
+                entries.push((name, data));
+            }
+            let mut checksums = HashMap::new();
+            for (name, data) in &entries {
+                checksums.insert(name.clone(), sha256_hex(data));
+            }
+            let manifest = BackupManifest {
+                format_version: BACKUP_FORMAT_VERSION,
+                app_version: "1.0.0".into(),
+                exported_at: "2025-12-01T00:00:00Z".into(),
+                bundle_type: "single_project".into(),
+                contains_secrets: false,
+                project_name: Some("Legacy V1 Bundle".into()),
+                counts: BackupEntityCounts {
+                    papers: 1,
+                    projects: 1,
+                    project_papers: 1,
+                    templates: 1,
+                    analysis_results: 1,
+                    journal_metrics_cache: 1,
+                    providers: 0,
+                    app_settings: 0,
+                },
+                checksums,
+            };
+            let mut z = ZipWriter::new(File::create(&legacy_v1_zip).unwrap());
+            let opts = SimpleFileOptions::default();
+            z.start_file("manifest.json", opts).unwrap();
+            z.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            for (name, data) in entries {
+                z.start_file(&name, opts).unwrap();
+                z.write_all(&data).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let mut v1_restore_conn = fresh_conn();
+        let v1_res = import_backup_archive(&mut v1_restore_conn, &legacy_v1_zip).unwrap();
+        assert_eq!(v1_res.imported_analysis_results, 1);
+        let v1_rows = list_review_papers(
+            &v1_restore_conn,
+            &proj.id,
+            &ProjectPaperFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(v1_rows.len(), 1);
+        assert!(v1_rows[0].title_zh.is_none());
+        assert!(v1_rows[0].abstract_zh.is_none());
     }
 }

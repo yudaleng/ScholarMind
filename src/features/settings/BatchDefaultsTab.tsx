@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/components/ui/toast";
 import { extractErrorMessage } from "@/lib/utils";
 import { useAppStore } from "@/stores/useAppStore";
@@ -27,12 +28,16 @@ export function BatchDefaultsTab() {
   const [downloadLimit, setDownloadLimit] = React.useState(
     String(settings.defaultDownloadLimit),
   );
+  const [includeTranslation, setIncludeTranslation] = React.useState(
+    settings.includeTranslationInAnalysis ?? true,
+  );
   const [saving, setSaving] = React.useState(false);
 
   React.useEffect(() => {
     setConcurrency(String(settings.defaultConcurrency));
     setTimeoutSecs(String(settings.defaultTimeoutSecs));
     setDownloadLimit(String(settings.defaultDownloadLimit));
+    setIncludeTranslation(settings.includeTranslationInAnalysis ?? true);
   }, [settings]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -46,6 +51,7 @@ export function BatchDefaultsTab() {
           5000,
           Math.max(1, Number(downloadLimit) || 20),
         ),
+        includeTranslationInAnalysis: includeTranslation,
       });
       pushToast({
         title: "批量默认参数已保存",
@@ -115,6 +121,22 @@ export function BatchDefaultsTab() {
             <p className="text-[11px] text-[var(--text-muted)]">
               默认 20 篇，兼顾试跑速度与配额可控。
             </p>
+          </div>
+
+          <div className="sm:col-span-3 flex items-center justify-between gap-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-3.5 py-3">
+            <div className="space-y-0.5">
+              <div className="text-xs font-medium text-[var(--text-primary)]">
+                AI 分析时同步翻译标题与摘要（中文）
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                默认开启。与结构化字段提取在同一次模型请求中联合完成，不增加额外请求次数（自动将输出上限提升至 4096 Token 防截断）。
+              </p>
+            </div>
+            <Switch
+              checked={includeTranslation}
+              onCheckedChange={setIncludeTranslation}
+              aria-label="AI 分析时同步翻译标题与摘要"
+            />
           </div>
         </CardContent>
       </Card>

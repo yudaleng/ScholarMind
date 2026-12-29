@@ -41,12 +41,21 @@ pub async fn save_paper_analysis_edits(
     state: State<'_, AppState>,
     project_id: String,
     paper_id: String,
-    edited_json: Value,
+    edited_json: Option<Value>,
+    edited_title_zh: Option<String>,
+    edited_abstract_zh: Option<String>,
 ) -> AppResult<AnalysisDetailDto> {
     state
         .db
         .run(move |conn| {
-            review::save_paper_analysis_edits(conn, &project_id, &paper_id, edited_json)
+            review::save_paper_analysis_edits(
+                conn,
+                &project_id,
+                &paper_id,
+                edited_json,
+                edited_title_zh,
+                edited_abstract_zh,
+            )
         })
         .await
 }

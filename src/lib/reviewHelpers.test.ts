@@ -105,7 +105,18 @@ describe("reviewHelpers (M4)", () => {
     const cols = buildExportColumnOptions(["sciif", "xdu"], catalog, template);
     expect(cols.some((c) => c.key === "metric:sciif" && c.label === "影响因子 (IF)")).toBe(true);
     expect(cols.some((c) => c.key === "metric:xdu" && c.label === "西安电子科技大学")).toBe(true);
+    expect(cols.some((c) => c.key === "meta:title_zh" && c.defaultChecked)).toBe(true);
+    expect(cols.some((c) => c.key === "meta:abstract_zh" && c.defaultChecked)).toBe(true);
     expect(cols.some((c) => c.key === "ai:core_conclusion" && c.label === "核心结论")).toBe(true);
+
+    // When selectedMetrics is empty, recommended metrics are still exposed and defaultChecked
+    const emptySelectedCols = buildExportColumnOptions([], catalog, template);
+    expect(
+      emptySelectedCols.some((c) => c.key === "metric:sciif" && c.defaultChecked),
+    ).toBe(true);
+    expect(
+      emptySelectedCols.some((c) => c.key === "metric:xdu" && !c.defaultChecked),
+    ).toBe(true);
 
     expect(resolveExportScopeCount("all", 100, 42, 7)).toBe(100);
     expect(resolveExportScopeCount("filtered", 100, 42, 7)).toBe(42);

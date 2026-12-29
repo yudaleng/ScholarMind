@@ -107,6 +107,7 @@ export interface AppSettings {
   defaultTimeoutSecs: number;
   defaultDownloadLimit: number;
   disableThinkingForReasoningModels: boolean;
+  includeTranslationInAnalysis: boolean;
   theme: ThemePreference;
   language: AppLanguage;
   onboardingCompleted: boolean;
@@ -126,6 +127,7 @@ export interface UpdateAppSettingsInput {
   defaultTimeoutSecs?: number;
   defaultDownloadLimit?: number;
   disableThinkingForReasoningModels?: boolean;
+  includeTranslationInAnalysis?: boolean;
   theme?: ThemePreference;
   language?: AppLanguage;
   onboardingCompleted?: boolean;
@@ -235,6 +237,7 @@ export interface ProjectSummaryDto {
   templateVersion: number | null;
   templateName: string | null;
   selectedMetrics: string[];
+  includeTranslation?: boolean;
   status: ProjectStatus | string;
   pauseReason: string | null;
   paperCount: number;
@@ -255,6 +258,7 @@ export interface CreateProjectInput {
   templateId?: string;
   downloadLimit?: number;
   selectedMetrics?: string[];
+  includeTranslation?: boolean;
 }
 
 export interface UpdateProjectInput {
@@ -264,6 +268,7 @@ export interface UpdateProjectInput {
   templateId?: string;
   downloadLimit?: number;
   selectedMetrics?: string[];
+  includeTranslation?: boolean;
 }
 
 export interface DataQualityAudit {
@@ -494,6 +499,8 @@ export interface BatchAnalysisOptions {
   timeoutSecs?: number;
   includeEasyscholar?: boolean;
   disableThinking?: boolean;
+  includeTranslation?: boolean;
+  rerunMissingTranslation?: boolean;
 }
 
 export interface BatchReadinessCheck {
@@ -524,6 +531,8 @@ export interface BatchPreparationSummary {
   defaultTimeoutSecs: number;
   hasEasyscholarKey: boolean;
   selectedMetricsCount: number;
+  includeTranslation: boolean;
+  missingTranslationCount: number;
   canStart: boolean;
   checks: BatchReadinessCheck[];
 }
@@ -576,6 +585,12 @@ export interface AnalysisDetailDto {
   rawResponse: string | null;
   structuredJson: Record<string, unknown> | null;
   editedJson: Record<string, unknown> | null;
+  titleZh?: string | null;
+  abstractZh?: string | null;
+  aiTitleZh?: string | null;
+  aiAbstractZh?: string | null;
+  editedTitleZh?: string | null;
+  editedAbstractZh?: string | null;
   promptTokens: number;
   completionTokens: number;
   estimatedCostUsd: number;
@@ -653,6 +668,12 @@ export interface ReviewPaperRowDto {
   impactFactor: number | null;
   selectedMetricsValues: Record<string, string>;
   effectiveFields: Record<string, string>;
+  titleZh?: string | null;
+  abstractZh?: string | null;
+  aiTitleZh?: string | null;
+  aiAbstractZh?: string | null;
+  editedTitleZh?: string | null;
+  editedAbstractZh?: string | null;
   createdAt: number;
 }
 
