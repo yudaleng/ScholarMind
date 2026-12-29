@@ -27,7 +27,7 @@ import type { ModelSlot, ProviderDto } from "@/types/ipc";
 const UNSET_VALUE = "__unset__";
 
 export function ModelSlotsTab() {
-  const { providers, settings, updateSettings, openSettingsTab } = useAppStore();
+  const { providers, settings, updateSettings } = useAppStore();
   const { pushToast } = useToast();
 
   const [querySlot, setQuerySlot] = React.useState<ModelSlot | null>(
@@ -80,15 +80,8 @@ export function ModelSlotsTab() {
         <Card className="border-[var(--status-warning)]/40 bg-[var(--status-warning-bg)]">
           <CardContent className="flex items-center justify-between gap-4 py-3.5">
             <p className="text-xs text-[var(--status-warning)]">
-              尚未添加带有可用模型的 AI 接入商。请先在「AI 接入商与模型」中添加并勾选至少一个模型。
+              尚未添加带有可用模型的已启用 AI 接入商。请在下方「已配置接入商」中添加或启用接入商并勾选至少一个模型。
             </p>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => openSettingsTab("providers")}
-            >
-              前往配置接入商
-            </Button>
           </CardContent>
         </Card>
       )}
@@ -98,7 +91,11 @@ export function ModelSlotsTab() {
           title="检索式生成模型"
           description="将自然语言研究问题转换为规范的 PubMed 布尔检索式，建议使用高指令遵循度、低延迟模型。"
           icon={<SearchCode className="h-4 w-4 text-[var(--accent-primary)]" />}
-          providers={activeProviders}
+          providers={providers.filter(
+            (p) =>
+              (p.isEnabled && getAllProviderModels(p).length > 0) ||
+              p.id === querySlot?.providerId,
+          )}
           slot={querySlot}
           onChange={setQuerySlot}
         />
@@ -107,7 +104,11 @@ export function ModelSlotsTab() {
           title="批量文献分析模型"
           description="对大批量文献标题与摘要执行结构化 JSON 提取，支持跨供应商独立选配高性价比或免费模型。"
           icon={<Cpu className="h-4 w-4 text-[var(--accent-primary)]" />}
-          providers={activeProviders}
+          providers={providers.filter(
+            (p) =>
+              (p.isEnabled && getAllProviderModels(p).length > 0) ||
+              p.id === batchSlot?.providerId,
+          )}
           slot={batchSlot}
           onChange={setBatchSlot}
         />
@@ -207,10 +208,16 @@ function SlotCard({
               {providers.map((p) => (
                 <SelectItem key={p.id} value={p.id}>
                   {p.name}
+                  {!p.isEnabled ? "（已停用）" : ""}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
+          {selectedProvider && !selectedProvider.isEnabled && (
+            <p className="text-[11px] text-[var(--status-warning)]">
+              当前绑定的接入商已停用，请更换接入商或在下方重新启用后保存。
+            </p>
+          )}
         </div>
 
         <div className="space-y-1.5">

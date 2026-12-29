@@ -49,7 +49,8 @@ import { api } from "@/lib/tauri";
 import { moveFieldItem, validateTemplateDraft } from "@/lib/templateValidation";
 import { cn, extractErrorMessage } from "@/lib/utils";
 import { useAppStore } from "@/stores/useAppStore";
-import type { TemplateDto, TemplateField } from "@/types/ipc";
+import { useProjectStore } from "@/stores/useProjectStore";
+import type { ProjectSummaryDto, TemplateDto, TemplateField } from "@/types/ipc";
 
 function emptyField(index: number): TemplateField {
   return {
@@ -63,7 +64,8 @@ function emptyField(index: number): TemplateField {
 
 export function TemplatesPage() {
   const { t } = useTranslation();
-  const { templates, refreshTemplates } = useAppStore();
+  const { templates, settings, refreshTemplates } = useAppStore();
+  const { projects, updateProject } = useProjectStore();
   const { pushToast } = useToast();
 
   const [selectedId, setSelectedId] = React.useState<string>(
@@ -80,6 +82,17 @@ export function TemplatesPage() {
 
   const [saving, setSaving] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
+  const [previewWithTranslation, setPreviewWithTranslation] = React.useState(
+    settings.includeTranslationInAnalysis ?? true,
+  );
+  const [backendPromptPreview, setBackendPromptPreview] = React.useState<
+    string | null
+  >(null);
+  const [upgradePromptState, setUpgradePromptState] = React.useState<{
+    newTemplate: TemplateDto;
+    boundProjects: ProjectSummaryDto[];
+  } | null>(null);
+  const [upgradingProjects, setUpgradingProjects] = React.useState(false);
   const [importDialogOpen, setImportDialogOpen] = React.useState(false);
   const [importJsonText, setImportJsonText] = React.useState("");
   const [exportJsonModal, setExportJsonModal] = React.useState<string | null>(
@@ -136,10 +149,57 @@ export function TemplatesPage() {
     ],
   );
 
-  const systemPrompt = React.useMemo(
+  const fallbackSystemPrompt = React.useMemo(
     () => buildTemplateSystemPrompt(previewTemplateObj),
     [previewTemplateObj],
   );
+
+  // M7: Fetch live System Prompt preview directly from backend so it matches LLM payload 100%
+  const previewSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    if (fields.length === 0) {
+      setBackendPromptPreview(null);
+      return;
+    }
+    const seq = ++previewSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void api
+        .previewTemplatePrompt(
+          {
+            id: creatingNew ? undefined : activeTemplate?.id,
+            name: name.trim() || "未命名模板",
+            description: description.trim(),
+            outputLanguage,
+            fields,
+            customInstructions: customInstructions.trim() || null,
+          },
+          undefined,
+          previewWithTranslation,
+        )
+        .then((res) => {
+          if (seq === previewSeqRef.current && res?.systemPrompt) {
+            setBackendPromptPreview(res.systemPrompt);
+          }
+        })
+        .catch(() => {
+          if (seq === previewSeqRef.current) {
+            setBackendPromptPreview(null);
+          }
+        });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeTemplate?.id,
+    creatingNew,
+    customInstructions,
+    description,
+    fields,
+    name,
+    outputLanguage,
+    previewWithTranslation,
+  ]);
+
+  const systemPrompt = backendPromptPreview ?? fallbackSystemPrompt;
 
   const startCreateNew = () => {
     setCreatingNew(true);
@@ -178,6 +238,7 @@ export function TemplatesPage() {
 
     setSaving(true);
     try {
+      const prevId = activeTemplate?.id ?? null;
       const prevVersion = activeTemplate?.version ?? 1;
       const saved = await api.saveTemplate({
         id: creatingNew ? undefined : activeTemplate?.id,
@@ -190,17 +251,25 @@ export function TemplatesPage() {
       await refreshTemplates();
       setCreatingNew(false);
       setSelectedId(saved.id);
+      const bumpedVersion = !creatingNew && saved.version > prevVersion;
       pushToast({
-        title:
-          !creatingNew && saved.version > prevVersion
-            ? `已保存为新版本 v${saved.version}`
-            : `模板已保存：${saved.name}`,
-        description:
-          !creatingNew && saved.version > prevVersion
-            ? "原版本已被项目/分析记录引用，已自动冻结旧版并生成新版快照。"
-            : undefined,
+        title: bumpedVersion
+          ? `已保存为新版本 v${saved.version}`
+          : `模板已保存：${saved.name}`,
+        description: bumpedVersion
+          ? "原版本已被项目/分析记录引用，已自动冻结旧版并生成新版快照。"
+          : undefined,
         variant: "success",
       });
+      if (bumpedVersion && prevId) {
+        const affected = projects.filter((p) => p.templateId === prevId);
+        if (affected.length > 0) {
+          setUpgradePromptState({
+            newTemplate: saved,
+            boundProjects: affected,
+          });
+        }
+      }
     } catch (err) {
       pushToast({
         title: "保存模板失败",
@@ -686,26 +755,36 @@ export function TemplatesPage() {
 
               <Separator />
 
-              {/* Real-time System Prompt Preview */}
+              {/* Real-time System Prompt Preview (M7: Backend-generated) */}
               <div>
-                <div className="mb-2 flex items-center justify-between">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
                     <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                    实时生成的 System Prompt 预览
+                    实时生成的 System Prompt 预览（后端同源）
                   </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void handleCopyPrompt()}
-                  >
-                    {copied ? (
-                      <Check className="h-3.5 w-3.5 text-[var(--status-success)]" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    {copied ? t("templates.copied") : t("templates.copyPrompt")}
-                  </Button>
+                  <div className="flex items-center gap-3">
+                    <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] cursor-pointer">
+                      <Switch
+                        checked={previewWithTranslation}
+                        onCheckedChange={setPreviewWithTranslation}
+                        aria-label="预览含标题和摘要翻译"
+                      />
+                      <span>含标题/摘要翻译</span>
+                    </label>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleCopyPrompt()}
+                    >
+                      {copied ? (
+                        <Check className="h-3.5 w-3.5 text-[var(--status-success)]" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copied ? t("templates.copied") : t("templates.copyPrompt")}
+                    </Button>
+                  </div>
                 </div>
                 <pre className="font-mono-code max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
                   {systemPrompt}
@@ -780,6 +859,74 @@ export function TemplatesPage() {
             >
               <Copy className="h-3.5 w-3.5" />
               复制 JSON
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Version Bump Project Upgrade Prompt */}
+      <Dialog
+        open={Boolean(upgradePromptState)}
+        onOpenChange={(open) => {
+          if (!open && !upgradingProjects) setUpgradePromptState(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              已生成新版本 v{upgradePromptState?.newTemplate.version}
+            </DialogTitle>
+            <DialogDescription>
+              检测到有 {upgradePromptState?.boundProjects.length} 个项目仍绑定旧版模板，是否将其同步切换至新版本？
+            </DialogDescription>
+          </DialogHeader>
+          {upgradePromptState && (
+            <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 p-2.5 text-xs">
+              {upgradePromptState.boundProjects.map((p) => (
+                <div key={p.id} className="truncate text-[var(--text-secondary)]">
+                  • {p.name}
+                </div>
+              ))}
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={upgradingProjects}
+              onClick={() => setUpgradePromptState(null)}
+            >
+              保留旧版绑定
+            </Button>
+            <Button
+              type="button"
+              disabled={upgradingProjects}
+              onClick={async () => {
+                if (!upgradePromptState) return;
+                setUpgradingProjects(true);
+                try {
+                  for (const proj of upgradePromptState.boundProjects) {
+                    await updateProject(proj.id, {
+                      templateId: upgradePromptState.newTemplate.id,
+                    });
+                  }
+                  pushToast({
+                    title: `已将 ${upgradePromptState.boundProjects.length} 个项目升级至 v${upgradePromptState.newTemplate.version}`,
+                    variant: "success",
+                  });
+                  setUpgradePromptState(null);
+                } catch (err) {
+                  pushToast({
+                    title: "同步切换项目模板失败",
+                    description: extractErrorMessage(err),
+                    variant: "error",
+                  });
+                } finally {
+                  setUpgradingProjects(false);
+                }
+              }}
+            >
+              {upgradingProjects ? "切换中…" : "同步切换至新版"}
             </Button>
           </DialogFooter>
         </DialogContent>

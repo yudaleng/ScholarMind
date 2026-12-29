@@ -7,10 +7,10 @@ import "@/i18n";
 import { api } from "@/lib/tauri";
 import { useAppStore } from "@/stores/useAppStore";
 import { useProjectStore } from "@/stores/useProjectStore";
-import type { BootstrapState } from "@/types/ipc";
+import type { BootstrapState, DashboardSummaryDto } from "@/types/ipc";
 
 const mockBootstrap: BootstrapState = {
-  appVersion: "1.0.0",
+  appVersion: "1.0.1",
   settings: {
     queryGenerationSlot: {
       providerId: "prov-1",
@@ -29,6 +29,7 @@ const mockBootstrap: BootstrapState = {
     defaultDownloadLimit: 20,
     disableThinkingForReasoningModels: true,
     includeTranslationInAnalysis: true,
+    enableScreeningMode: false,
     theme: "system",
     language: "zh-CN",
     onboardingCompleted: true,
@@ -109,16 +110,26 @@ const mockBootstrap: BootstrapState = {
   },
 };
 
-describe("ScholarMind App M1 workbench", () => {
+const mockDashboard: DashboardSummaryDto = {
+  totalUniquePapers: 42,
+  totalCachedJournals: 12,
+  totalCacheReusedAnalyses: 8,
+  activeBatches: [],
+  activeDownloads: [],
+  recentProjects: [],
+};
+
+describe("ScholarMind App v1.0.1 workbench", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     useAppStore.setState({
       loading: true,
       initialized: false,
       initError: null,
-      activeSection: "workspace",
-      activeSettingsTab: "providers",
+      activeSection: "dashboard",
+      activeSettingsTab: "models",
       onboardingOpen: false,
+      dashboardSummary: null,
     });
     useProjectStore.setState({
       projects: [],
@@ -129,47 +140,65 @@ describe("ScholarMind App M1 workbench", () => {
       papersLoading: false,
       selectedPaperId: null,
       selectedPaperDetail: null,
+      activeDownloads: {},
       downloadProgress: null,
+      batchSnapshotsByProject: {},
     });
     vi.spyOn(api, "getBootstrapState").mockResolvedValue(mockBootstrap);
     vi.spyOn(api, "listProjects").mockResolvedValue([]);
     vi.spyOn(api, "listEasyScholarMetricCatalog").mockResolvedValue([]);
+    vi.spyOn(api, "listActiveDownloads").mockResolvedValue([]);
+    vi.spyOn(api, "getDashboardSummary").mockResolvedValue(mockDashboard);
+    vi.spyOn(api, "previewTemplatePrompt").mockResolvedValue({
+      systemPrompt: "Backend Prompt Preview",
+      userPromptSample: "",
+      schemaExampleJson: "{}",
+    });
     vi.spyOn(api, "getAppRuntimeInfo").mockResolvedValue({
-      appVersion: "1.0.0",
+      appVersion: "1.0.1",
       os: "macos",
       arch: "aarch64",
       appDataDir: "/tmp/scholarmind-data",
       logDir: "/tmp/scholarmind-logs",
       autoCheckUpdates: true,
       updateFeedUrl: "",
+      defaultUpdateFeedUrl:
+        "https://github.com/yudaleng/ScholarMind/releases/latest/download/latest.json",
+      officialReleasesPageUrl:
+        "https://github.com/yudaleng/ScholarMind/releases",
       lastUpdateCheckAt: null,
     });
     vi.spyOn(api, "checkAppUpdate").mockResolvedValue({
-      status: "unconfigured",
-      currentVersion: "1.0.0",
+      status: "no_release",
+      currentVersion: "1.0.1",
       latestVersion: null,
       releaseName: null,
       releaseNotes: null,
       publishedAt: null,
       downloadUrl: null,
-      releasePageUrl: null,
+      releasePageUrl: "https://github.com/yudaleng/ScholarMind/releases",
       matchedAssetName: null,
-      checkedAt: null,
-      message: "当前为本机开发版，填入 Releases 地址后即可开启在线检查",
+      checkedAt: 1700000000,
+      message: "当前仓库尚未发布正式版本，已处于最新本机版本",
     });
     vi.spyOn(api, "onPubMedDownloadProgress").mockResolvedValue(() => {});
     vi.spyOn(api, "onBatchProgress").mockResolvedValue(() => {});
     vi.spyOn(api, "onBatchState").mockResolvedValue(() => {});
     vi.spyOn(api, "onBatchLog").mockResolvedValue(() => {});
     vi.spyOn(api, "onCloseRequestedWhileRunning").mockResolvedValue(() => {});
+    vi.spyOn(api, "onWindowFileDrop").mockResolvedValue(() => {});
   });
 
-  it("renders workspace readiness, dual model chips, templates, and settings navigation", async () => {
+  it("lands on Dashboard, renders dual model chips, templates, and 6-tab settings navigation", async () => {
     const user = userEvent.setup();
     render(<App />);
 
+    // Default landing is Dashboard with global stats
     await waitFor(() => {
-      expect(screen.getByText("环境就绪检查")).toBeInTheDocument();
+      expect(
+        screen.getByRole("heading", { name: "首页工作台" }),
+      ).toBeInTheDocument();
+      expect(screen.getByText("42")).toBeInTheDocument();
     });
 
     // Dual model slots visible in sidebar chips
@@ -185,15 +214,7 @@ describe("ScholarMind App M1 workbench", () => {
       expect(screen.getByText("background_problem")).toBeInTheDocument();
     });
 
-    // Navigate to Search & Import and verify PubMed default limit = 20 and Local Import tab
-    await user.click(screen.getByRole("button", { name: "检索与导入" }));
-    await waitFor(() => {
-      expect(screen.getByText("PubMed 在线检索")).toBeInTheDocument();
-      expect(screen.getByText("本地多格式导入 (6 种)")).toBeInTheDocument();
-      expect(screen.getByDisplayValue("20")).toBeInTheDocument();
-    });
-
-    // Navigate to Settings
+    // Navigate to consolidated 6-tab Settings
     await user.click(screen.getByRole("button", { name: /设置/ }));
     await waitFor(() => {
       expect(screen.getByText("已配置接入商")).toBeInTheDocument();
@@ -209,17 +230,18 @@ describe("ScholarMind App M1 workbench", () => {
       expect(screen.getByText("一键导出整库备份")).toBeInTheDocument();
     });
 
-    // Navigate to About & Updates tab inside Settings
-    await user.click(screen.getByRole("tab", { name: "关于与更新" }));
+    // Navigate to Appearance & Updates combined tab inside Settings
+    await user.click(screen.getByRole("tab", { name: "外观与更新" }));
     await waitFor(() => {
       expect(screen.getByText("ScholarMind Desktop")).toBeInTheDocument();
       expect(screen.getByText("立即检查更新")).toBeInTheDocument();
     });
   });
 
-  it("opens onboarding wizard automatically on first launch when onboardingCompleted is false", async () => {
+  it("opens onboarding wizard automatically ONLY when onboardingCompleted is false and no providers exist (M10)", async () => {
     vi.spyOn(api, "getBootstrapState").mockResolvedValue({
       ...mockBootstrap,
+      providers: [],
       settings: {
         ...mockBootstrap.settings,
         onboardingCompleted: false,

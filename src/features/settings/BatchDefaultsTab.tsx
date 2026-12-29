@@ -31,6 +31,9 @@ export function BatchDefaultsTab() {
   const [includeTranslation, setIncludeTranslation] = React.useState(
     settings.includeTranslationInAnalysis ?? true,
   );
+  const [enableScreeningMode, setEnableScreeningMode] = React.useState(
+    settings.enableScreeningMode ?? false,
+  );
   const [saving, setSaving] = React.useState(false);
 
   React.useEffect(() => {
@@ -38,6 +41,7 @@ export function BatchDefaultsTab() {
     setTimeoutSecs(String(settings.defaultTimeoutSecs));
     setDownloadLimit(String(settings.defaultDownloadLimit));
     setIncludeTranslation(settings.includeTranslationInAnalysis ?? true);
+    setEnableScreeningMode(settings.enableScreeningMode ?? false);
   }, [settings]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -52,9 +56,10 @@ export function BatchDefaultsTab() {
           Math.max(1, Number(downloadLimit) || 20),
         ),
         includeTranslationInAnalysis: includeTranslation,
+        enableScreeningMode,
       });
       pushToast({
-        title: "批量默认参数已保存",
+        title: "分析与审阅偏好已保存",
         variant: "success",
       });
     } catch (err) {
@@ -136,6 +141,22 @@ export function BatchDefaultsTab() {
               checked={includeTranslation}
               onCheckedChange={setIncludeTranslation}
               aria-label="AI 分析时同步翻译标题与摘要"
+            />
+          </div>
+
+          <div className="sm:col-span-3 flex items-center justify-between gap-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-3.5 py-3">
+            <div className="space-y-0.5">
+              <div className="text-xs font-medium text-[var(--text-primary)]">
+                启用文献初筛模式（纳入 / 排除 / 待定）
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                默认关闭，适合直接阅读文献与导出结构化表格；需要系统综述 PRISMA 初筛时，可在此或论文表格右上角随时开启，显示初筛列、计数筛选栏与 1/2/3/0 快捷键。
+              </p>
+            </div>
+            <Switch
+              checked={enableScreeningMode}
+              onCheckedChange={setEnableScreeningMode}
+              aria-label="启用文献初筛模式"
             />
           </div>
         </CardContent>

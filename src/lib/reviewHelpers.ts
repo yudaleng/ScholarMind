@@ -1,4 +1,5 @@
 import type {
+  ExportFormat,
   ExportScope,
   MetricDefinition,
   ProjectPaperFilter,
@@ -53,6 +54,7 @@ export function getScreeningMeta(status: string): ScreeningStatusMeta {
 export const ANALYSIS_STATUS_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "succeeded", label: "已成功" },
   { value: "reused_cache", label: "缓存复用" },
+  { value: "manual_only", label: "人工编辑" },
   { value: "failed", label: "失败" },
   { value: "unknown_billed", label: "结果未知 · 可能已计费" },
   { value: "running", label: "运行中" },
@@ -119,18 +121,7 @@ export function normalizeReviewFilterForIpc(
   };
 }
 
-/**
- * Returns true if the keyboard event originated from an editable element or dialog overlay,
- * so single-key screening shortcuts (`j/k/1/2/3/0`) never interfere with typing or modals.
- */
-export function isEditableEventTarget(target: EventTarget | null): boolean {
-  // P2-7: Block background table screening shortcuts whenever any modal/dialog is open
-  if (
-    typeof document !== "undefined" &&
-    document.querySelector('[role="dialog"], [role="alertdialog"]')
-  ) {
-    return true;
-  }
+function isTargetEditableInput(target: EventTarget | null): boolean {
   if (!target || typeof target !== "object") return false;
   const el = target as HTMLElement;
   const tag = (el.tagName || "").toUpperCase();
@@ -145,17 +136,173 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
     if (ce === "" || ce === "true" || ce === "plaintext-only") {
       return true;
     }
+    const role = el.getAttribute("role");
+    if (
+      role === "listbox" ||
+      role === "option" ||
+      role === "menu" ||
+      role === "menuitem"
+    ) {
+      return true;
+    }
   }
   if (typeof el.closest === "function") {
     if (
       el.closest(
-        'input, textarea, select, [contenteditable="true"], [role="dialog"], [role="alertdialog"]',
+        'input, textarea, select, [contenteditable="true"], [role="listbox"], [role="option"], [role="menu"], [role="menuitem"]',
       )
     ) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Returns true if the keyboard event originated from an editable element,
+ * open Radix listbox/menu popup, or modal/dialog overlay, so background
+ * table shortcuts (`j/k/↑/↓/1/2/3/0`) never interfere with typing or popups (M5).
+ */
+export function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (
+    typeof document !== "undefined" &&
+    document.querySelector(
+      '[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"]',
+    )
+  ) {
+    return true;
+  }
+  if (isTargetEditableInput(target)) {
+    return true;
+  }
+  if (target && typeof target === "object") {
+    const el = target as HTMLElement;
+    if (
+      typeof el.closest === "function" &&
+      el.closest('[role="dialog"], [role="alertdialog"]')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Keyboard guard for shortcuts INSIDE an open modal (e.g. PaperReaderModal).
+ * Blocks shortcuts when typing in inputs/textareas or when a nested menu/listbox/alertdialog is open,
+ * while still allowing modal-level navigation shortcuts (`←`/`→`/`j`/`k`).
+ */
+export function isModalEditableEventTarget(target: EventTarget | null): boolean {
+  if (
+    typeof document !== "undefined" &&
+    document.querySelector('[role="alertdialog"], [role="listbox"], [role="menu"]')
+  ) {
+    return true;
+  }
+  return isTargetEditableInput(target);
+}
+
+/**
+ * Formats multi-currency cost map (M11), e.g. `{ CNY: 0.12, USD: 0.05 }` -> `"¥0.12 + $0.05"`.
+ */
+export function formatCostByCurrency(
+  costByCurrency?: Record<string, number> | null,
+  fallbackAmount = 0,
+  fallbackCurrency = "USD",
+): string {
+  const entries = Object.entries(costByCurrency ?? {})
+    .filter(([, amount]) => typeof amount === "number" && amount > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+
+  const formatOne = (currency: string, amount: number) => {
+    const upper = currency.toUpperCase();
+    const symbol = upper === "CNY" || upper === "RMB" ? "¥" : "$";
+    const digits = amount > 0 && amount < 0.01 ? 4 : 3;
+    return `${symbol}${amount.toFixed(digits)}`;
+  };
+
+  if (entries.length > 0) {
+    return entries.map(([currency, amount]) => formatOne(currency, amount)).join(" + ");
+  }
+
+  return formatOne(fallbackCurrency, Math.max(0, fallbackAmount || 0));
+}
+
+export type TableDensity = "comfortable" | "compact";
+
+const TABLE_DENSITY_KEY = "scholarmind.table.density.v1";
+const TABLE_COLUMNS_KEY_PREFIX = "scholarmind.table.columns.v1.";
+const EXPORT_PREFS_KEY = "scholarmind.export.prefs.v1";
+
+export function loadTableDensity(): TableDensity {
+  try {
+    const raw = window.localStorage.getItem(TABLE_DENSITY_KEY);
+    return raw === "compact" ? "compact" : "comfortable";
+  } catch {
+    return "comfortable";
+  }
+}
+
+export function saveTableDensity(density: TableDensity): void {
+  try {
+    window.localStorage.setItem(TABLE_DENSITY_KEY, density);
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+export function loadTableVisibleColumns(projectId: string): string[] | null {
+  try {
+    const raw = window.localStorage.getItem(
+      `${TABLE_COLUMNS_KEY_PREFIX}${projectId}`,
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string")
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveTableVisibleColumns(
+  projectId: string,
+  columns: string[],
+): void {
+  try {
+    window.localStorage.setItem(
+      `${TABLE_COLUMNS_KEY_PREFIX}${projectId}`,
+      JSON.stringify(columns),
+    );
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+export interface StoredExportPrefs {
+  format?: ExportFormat;
+  selectedColumns?: string[];
+}
+
+export function loadExportPrefs(): StoredExportPrefs | null {
+  try {
+    const raw = window.localStorage.getItem(EXPORT_PREFS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredExportPrefs;
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveExportPrefs(prefs: StoredExportPrefs): void {
+  try {
+    window.localStorage.setItem(EXPORT_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage failures
+  }
 }
 
 export interface ExportColumnOption {

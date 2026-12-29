@@ -16,7 +16,7 @@ import {
   getRecommendedMetricKeys,
   groupMetricsByCategory,
 } from "@/lib/metrics";
-import { cn } from "@/lib/utils";
+import { cn, extractErrorMessage } from "@/lib/utils";
 import type { MetricDefinition } from "@/types/ipc";
 
 interface MetricsPickerDialogProps {
@@ -37,11 +37,13 @@ export function MetricsPickerDialog({
   const [draft, setDraft] = React.useState<string[]>(selected);
   const [search, setSearch] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+  const [saveError, setSaveError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (open) {
       setDraft(selected);
       setSearch("");
+      setSaveError(null);
     }
   }, [open, selected]);
 
@@ -58,9 +60,13 @@ export function MetricsPickerDialog({
 
   const handleSave = async () => {
     setSaving(true);
+    setSaveError(null);
     try {
       await onSave(draft);
       onOpenChange(false);
+    } catch (err) {
+      // M8: Keep dialog open and show error message on failure
+      setSaveError(extractErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -160,6 +166,12 @@ export function MetricsPickerDialog({
             </div>
           ))}
         </div>
+
+        {saveError && (
+          <div className="rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger-bg)] px-3 py-2 text-xs text-[var(--status-danger)]">
+            保存失败：{saveError}
+          </div>
+        )}
 
         <DialogFooter className="items-center justify-between sm:justify-between">
           <span className="text-xs text-[var(--text-muted)]">

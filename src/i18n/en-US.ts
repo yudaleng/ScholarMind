@@ -5,8 +5,8 @@ export const enUS = {
     loading: "Initializing local workbench…",
   },
   nav: {
-    workspace: "Workspace",
-    searchImport: "Search & Import",
+    dashboard: "Dashboard",
+    workspace: "Project Workspace",
     templates: "Templates",
     settings: "Settings",
     collapseSidebar: "Collapse sidebar (⌘/Ctrl+B)",
@@ -18,7 +18,8 @@ export const enUS = {
   },
   onboarding: {
     title: "Welcome to ScholarMind Desktop",
-    subtitle: "Configure your AI providers and scholarly sources in 3 quick steps. Keys stay strictly in local secure storage.",
+    subtitle:
+      "Configure your AI providers and scholarly sources in 3 quick steps. Keys stay strictly in local secure storage.",
     skip: "Skip for now",
     step1Title: "1. AI Provider & Dual Model Slots",
     step2Title: "2. PubMed & EasyScholar (Optional)",
@@ -29,27 +30,23 @@ export const enUS = {
   },
   workspace: {
     title: "Project Workspace",
-    subtitle: "Multi-project overview, cross-project deduplication, and literature screening",
-    emptyTitle: "Workbench Ready",
+    subtitle:
+      "Literature ingestion, AI structured extraction, full-width review, and export",
+    emptyTitle: "Select or create a research project",
     emptyDesc:
-      "Local SQLite storage (UUIDv7 sync-friendly schema), secure secret storage, and 3 built-in templates are initialized. Create a project or import literature to get started.",
+      "Retrieve directly from PubMed or import Web of Science, PubMed MEDLINE/NBIB, ScienceDirect, RIS, and BibTeX files with cross-project deduplication and zero-cost cache reuse.",
     readinessTitle: "Readiness Checklist",
     configureNow: "Open Settings",
     openWizard: "Reopen Setup Wizard",
     viewTemplates: "Browse Templates",
   },
-  searchImport: {
-    title: "Search & Import",
-    subtitle: "PubMed online search with AI query generation and 6 local citation formats",
-    comingM2Title: "Multi-source Literature Ingestion",
-    comingM2Desc:
-      "Retrieve directly from PubMed (esearch + efetch) or import Web of Science, PubMed MEDLINE/NBIB, ScienceDirect, RIS, and BibTeX files.",
-  },
   templates: {
     title: "Template Center",
-    subtitle: "Structured extraction templates and live System Prompt preview",
+    subtitle:
+      "Structured extraction templates, version snapshots, and live System Prompt preview",
     builtinBadge: "Built-in",
-    readonlyNotice: "Built-in templates are read-only. Duplicate any template to customize fields, version snapshots, and JSON sharing.",
+    readonlyNotice:
+      "Built-in templates are read-only. Duplicate any template to customize fields, manage versions, and share via JSON.",
     fieldsHeading: "Structured Extraction Fields",
     promptHeading: "Live System Prompt Preview",
     copyPrompt: "Copy Prompt",
@@ -59,16 +56,15 @@ export const enUS = {
   },
   settings: {
     title: "Settings",
-    subtitle: "Manage AI providers, dual model slots, PubMed & EasyScholar, secret vault, and diagnostics",
+    subtitle:
+      "Manage AI models & slots, scholarly data sources, review preferences, backup, security, and updates",
     tabs: {
-      providers: "AI Providers",
-      slots: "Model Slots",
-      datasources: "PubMed & EasyScholar",
-      batch: "Batch Defaults",
+      models: "AI Models & Slots",
+      datasources: "Data Sources & Metrics",
+      preferences: "Analysis & Review",
       backup: "Backup & Migration",
       security: "Security & Diagnostics",
-      appearance: "Appearance & Language",
-      about: "About & Updates",
+      appearance_updates: "Appearance & Updates",
     },
   },
 } as const;

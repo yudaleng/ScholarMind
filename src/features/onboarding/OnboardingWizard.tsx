@@ -324,8 +324,17 @@ export function OnboardingWizard() {
     ),
   );
 
+  const handleDialogOpenChange = (open: boolean) => {
+    if (!open) {
+      // M10: Persist onboardingCompleted=true when dismissing via Esc or overlay click
+      void handleSkip();
+    } else {
+      setOnboardingOpen(true);
+    }
+  };
+
   return (
-    <Dialog open={onboardingOpen} onOpenChange={setOnboardingOpen}>
+    <Dialog open={onboardingOpen} onOpenChange={handleDialogOpenChange}>
       <DialogContent className="max-w-2xl p-6" hideClose>
         <DialogHeader>
           <div className="flex items-center justify-between gap-4">

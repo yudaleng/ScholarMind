@@ -63,6 +63,13 @@ export function AboutUpdatesTab() {
     void loadRuntimeInfo().catch(() => {});
   }, [loadRuntimeInfo]);
 
+  const officialDefaultFeed =
+    runtimeInfo?.defaultUpdateFeedUrl ||
+    "https://github.com/yudaleng/ScholarMind/releases/latest/download/latest.json";
+  const officialReleasesUrl =
+    runtimeInfo?.officialReleasesPageUrl ||
+    "https://github.com/yudaleng/ScholarMind/releases";
+
   const feedDirty = feedUrlDraft.trim() !== settings.updateFeedUrl.trim();
   const feedValid = isValidUpdateFeedUrl(feedUrlDraft);
 
@@ -74,13 +81,34 @@ export function AboutUpdatesTab() {
       await loadRuntimeInfo().catch(() => {});
       pushToast({
         title: feedUrlDraft.trim()
-          ? "已保存更新源地址"
-          : "已清空更新源地址（切换为离线模式）",
+          ? "已保存自定义更新源地址"
+          : "已恢复官方默认更新源（yudaleng/ScholarMind）",
         variant: "success",
       });
     } catch (err) {
       pushToast({
         title: "保存更新源失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    } finally {
+      setSavingFeed(false);
+    }
+  };
+
+  const handleRestoreOfficialFeed = async () => {
+    setFeedUrlDraft("");
+    setSavingFeed(true);
+    try {
+      await updateSettings({ updateFeedUrl: "" });
+      await loadRuntimeInfo().catch(() => {});
+      pushToast({
+        title: "已恢复官方默认更新源（yudaleng/ScholarMind）",
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "恢复默认更新源失败",
         description: extractErrorMessage(err),
         variant: "error",
       });
@@ -122,6 +150,12 @@ export function AboutUpdatesTab() {
         pushToast({
           title: res.message,
           variant: "success",
+        });
+      } else if (res.status === "no_release") {
+        pushToast({
+          title: "当前仓库尚未发布正式版本",
+          description: res.message,
+          variant: "default",
         });
       } else if (res.status === "unconfigured") {
         pushToast({
@@ -172,19 +206,30 @@ export function AboutUpdatesTab() {
               </div>
             </div>
 
-            <Button
-              type="button"
-              size="sm"
-              disabled={checkingUpdate || !feedValid}
-              onClick={() => void handleCheckNow()}
-            >
-              {checkingUpdate ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              立即检查更新
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void api.openExternalUrl(officialReleasesUrl)}
+              >
+                GitHub Releases
+                <ExternalLink className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={checkingUpdate || !feedValid}
+                onClick={() => void handleCheckNow()}
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                立即检查更新
+              </Button>
+            </div>
           </div>
         </CardHeader>
 
@@ -303,7 +348,9 @@ export function AboutUpdatesTab() {
         <CardHeader>
           <CardTitle>版本检查偏好与更新源</CardTitle>
           <CardDescription>
-            轻量版本提醒模式：不依赖付费签名证书，自动过滤草稿与预发布版本；未配置更新源时保持完全离线，绝不发送无效网络请求。
+            默认检查官方仓库{" "}
+            <span className="font-mono-code">yudaleng/ScholarMind</span> 的
+            macOS / Windows 正式发布包（自动跳过草稿与预发布版本，主源不可达时自动回退 GitHub Releases API）。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -313,7 +360,7 @@ export function AboutUpdatesTab() {
                 启动时自动检查更新（每 24 小时最多 1 次）
               </div>
               <div className="text-[11px] text-[var(--text-muted)]">
-                仅在下方已配置更新源地址时生效，后台静默检查，不打断当前工作。
+                后台静默检查新版本，不打断当前科研阅读与批量分析。
               </div>
             </div>
             <Switch
@@ -326,15 +373,26 @@ export function AboutUpdatesTab() {
           <Separator />
 
           <div className="space-y-1.5">
-            <Label htmlFor="update-feed-url">
-              更新源 URL（可选，支持 GitHub Releases API 或静态 latest.json）
-            </Label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="update-feed-url">
+                更新源 URL（留空即使用官方默认源）
+              </Label>
+              {settings.updateFeedUrl.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleRestoreOfficialFeed()}
+                  className="text-[11px] text-[var(--accent-primary)] hover:underline cursor-pointer"
+                >
+                  恢复官方默认源
+                </button>
+              )}
+            </div>
             <div className="flex flex-wrap gap-2">
               <Input
                 id="update-feed-url"
                 value={feedUrlDraft}
                 onChange={(e) => setFeedUrlDraft(e.target.value)}
-                placeholder="例如：https://api.github.com/repos/<org>/<repo>/releases/latest"
+                placeholder={officialDefaultFeed}
                 className="min-w-[260px] flex-1 font-mono-code text-xs"
               />
               <Button
@@ -358,7 +416,10 @@ export function AboutUpdatesTab() {
               </p>
             ) : (
               <p className="text-[11px] text-[var(--text-muted)]">
-                留空表示本机开发/离线版；填入课题组发布仓库的 GitHub Releases API 地址或内部静态 JSON 即可启用新版本角标提醒。
+                当前生效源：
+                <span className="font-mono-code">
+                  {settings.updateFeedUrl.trim() || officialDefaultFeed}
+                </span>
               </p>
             )}
           </div>

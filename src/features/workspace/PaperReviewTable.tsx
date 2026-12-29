@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  type ColumnDef,
   createColumnHelper,
   tableFeatures,
   useTable,
@@ -7,19 +8,16 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowDown,
-  ArrowRight,
   ArrowUp,
   Check,
+  Columns3,
   Download,
-  FileText,
   Filter,
-  HelpCircle,
   Loader2,
-  Pencil,
-  RotateCcw,
+  Rows2,
+  Rows3,
   Search,
   Sparkles,
-  StickyNote,
   Trash2,
   X,
 } from "lucide-react";
@@ -27,6 +25,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { PopoverPortal } from "@/components/ui/popover-portal";
 import {
   Select,
   SelectContent,
@@ -34,6 +33,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { useToast } from "@/components/ui/toast";
 import { getMetricShortLabel } from "@/lib/metrics";
 import { formatSourceTypeLabel } from "@/lib/quality";
 import {
@@ -41,262 +42,547 @@ import {
   countActiveReviewFilters,
   getScreeningMeta,
   isEditableEventTarget,
+  loadTableDensity,
+  loadTableVisibleColumns,
   REVIEW_SORT_OPTIONS,
+  saveTableDensity,
+  saveTableVisibleColumns,
   SCREENING_STATUS_OPTIONS,
+  type TableDensity,
 } from "@/lib/reviewHelpers";
-import { cn } from "@/lib/utils";
+import { cn, extractErrorMessage } from "@/lib/utils";
+import { useAppStore } from "@/stores/useAppStore";
+import { useProjectStore } from "@/stores/useProjectStore";
 import type {
-  MetricDefinition,
-  ProjectPaperFilter,
-  ProjectSummaryDto,
   ReviewPaperRowDto,
   ReviewSortBy,
   ScreeningStatus,
 } from "@/types/ipc";
 
-interface PaperReviewTableProps {
-  project: ProjectSummaryDto;
-  sourceKeys: string[];
-  papers: ReviewPaperRowDto[];
-  loading: boolean;
-  filter: ProjectPaperFilter;
-  selectedPaperId: string | null;
-  selectedPaperIds: string[];
-  metricCatalog: MetricDefinition[];
-  onFilterChange: (patch: Partial<ProjectPaperFilter>) => void;
-  onResetFilter: () => void;
-  onSelectPaper: (paperId: string) => void;
-  onToggleSelect: (paperId: string) => void;
-  onSelectAllFiltered: (paperIds: string[]) => void;
-  onClearSelection: () => void;
-  onBulkScreening: (paperIds: string[], status: ScreeningStatus) => void;
-  onBulkRemove: (paperIds: string[]) => void;
-  onExportSelected: () => void;
-  onGoToSearch: () => void;
+const features = tableFeatures({});
+const columnHelper = createColumnHelper<typeof features, ReviewPaperRowDto>();
+
+function getColumnWidth(colId: string): number {
+  if (colId === "select") return 38;
+  if (colId === "title") return 340;
+  if (colId === "journal") return 200;
+  if (colId === "year") return 72;
+  if (colId === "analysisStatus") return 114;
+  if (colId === "screeningStatus") return 104;
+  if (colId.startsWith("metric:")) return 96;
+  if (colId.startsWith("ai:")) return 210;
+  return 160;
 }
 
-const reviewTableFeatures = tableFeatures({});
-const columnHelper = createColumnHelper<
-  typeof reviewTableFeatures,
-  ReviewPaperRowDto
->();
+interface PaperReviewTableProps {
+  onOpenReader: (paperId: string) => void;
+  onGoToExport: () => void;
+  onGoToIngest: () => void;
+}
+
+interface ColumnToggleOption {
+  id: string;
+  label: string;
+  group: "core" | "metrics" | "ai";
+}
+
+function getAnalysisStatusBadge(row: ReviewPaperRowDto): {
+  label: string;
+  variant: "success" | "secondary" | "danger" | "warning" | "default" | "outline";
+} {
+  if (row.analysisStatus === "manual_only") {
+    return { label: "人工编辑", variant: "outline" };
+  }
+  if (row.reusedFromCache && row.analysisStatus === "succeeded") {
+    return { label: "复用·零耗费", variant: "success" };
+  }
+  if (row.analysisStatus === "succeeded") {
+    return row.isEdited
+      ? { label: "已分析·已修订", variant: "success" }
+      : { label: "已成功", variant: "success" };
+  }
+  if (row.analysisStatus === "failed") {
+    return { label: "失败", variant: "danger" };
+  }
+  if (row.analysisStatus === "unknown_billed") {
+    return { label: "结果未知", variant: "warning" };
+  }
+  if (row.analysisStatus === "running") {
+    return { label: "分析中", variant: "default" };
+  }
+  return { label: "待分析", variant: "secondary" };
+}
 
 export function PaperReviewTable({
-  project,
-  sourceKeys,
-  papers,
-  loading,
-  filter,
-  selectedPaperId,
-  selectedPaperIds,
-  metricCatalog,
-  onFilterChange,
-  onResetFilter,
-  onSelectPaper,
-  onToggleSelect,
-  onSelectAllFiltered,
-  onClearSelection,
-  onBulkScreening,
-  onBulkRemove,
-  onExportSelected,
-  onGoToSearch,
+  onOpenReader,
+  onGoToExport,
+  onGoToIngest,
 }: PaperReviewTableProps) {
-  const scrollContainerRef = React.useRef<HTMLDivElement | null>(null);
-  const [showAdvanced, setShowAdvanced] = React.useState(false);
+  const { settings, metricCatalog, updateSettings } = useAppStore();
+  const {
+    projectDetail,
+    papers,
+    papersLoading,
+    reviewFilter,
+    selectedPaperIds,
+    selectedPaperId,
+    setReviewFilter,
+    resetReviewFilter,
+    fetchPapersForActiveProject,
+    togglePaperSelection,
+    setSelectedPaperIds,
+    clearPaperSelection,
+    updateScreening,
+    removePapersFromActiveProject,
+  } = useProjectStore();
+  const { pushToast } = useToast();
 
-  const selectedSet = React.useMemo(
-    () => new Set(selectedPaperIds),
-    [selectedPaperIds],
+  const project = projectDetail?.project ?? null;
+  const boundTemplate = projectDetail?.boundTemplate ?? null;
+  const screeningEnabled = Boolean(settings.enableScreeningMode);
+
+  // Local toolbar states
+  const [keywordDraft, setKeywordDraft] = React.useState(
+    reviewFilter.keyword ?? "",
+  );
+  const [filtersOpen, setFiltersOpen] = React.useState(false);
+  const [onlyWithAbstract, setOnlyWithAbstract] = React.useState(false);
+  const [onlyWithTranslation, setOnlyWithTranslation] = React.useState(false);
+  const [onlyEdited, setOnlyEdited] = React.useState(false);
+
+  // Metric filter inputs inside filter bar
+  const [metricFilterKey, setMetricFilterKey] = React.useState(
+    reviewFilter.metricFilters?.[0]?.key ?? "",
+  );
+  const [metricFilterQuery, setMetricFilterQuery] = React.useState(
+    reviewFilter.metricFilters?.[0]?.query ?? "",
   );
 
-  const activeFilterCount = countActiveReviewFilters(filter);
-  const allFilteredSelected =
-    papers.length > 0 && papers.every((p) => selectedSet.has(p.paperId));
+  // Density & Column customization (persisted)
+  const [density, setDensity] = React.useState<TableDensity>(() =>
+    loadTableDensity(),
+  );
+  const [columnsPopoverOpen, setColumnsPopoverOpen] = React.useState(false);
+  const columnsBtnRef = React.useRef<HTMLButtonElement | null>(null);
 
-  const activeMetricFilter = filter.metricFilters?.[0] ?? {
-    key: "",
-    query: "",
+  // Focused row for keyboard j/k/↑/↓ navigation (independent of modal open state)
+  const [focusedPaperId, setFocusedPaperId] = React.useState<string | null>(
+    null,
+  );
+
+  // Build available toggleable columns based on project & boundTemplate
+  const columnOptions = React.useMemo<ColumnToggleOption[]>(() => {
+    const opts: ColumnToggleOption[] = [
+      { id: "titleZh", label: "中文标题译文", group: "core" },
+      { id: "journal", label: "期刊与分区/IF 徽章", group: "core" },
+      { id: "year", label: "发表年份", group: "core" },
+      { id: "analysisStatus", label: "分析状态", group: "core" },
+    ];
+    for (const field of boundTemplate?.fields ?? []) {
+      opts.push({
+        id: `ai:${field.key}`,
+        label: `AI · ${field.label}`,
+        group: "ai",
+      });
+    }
+    for (const metricKey of project?.selectedMetrics ?? []) {
+      opts.push({
+        id: `metric:${metricKey}`,
+        label: `指标 · ${getMetricShortLabel(metricKey, metricCatalog)}`,
+        group: "metrics",
+      });
+    }
+    return opts;
+  }, [boundTemplate, project?.selectedMetrics, metricCatalog]);
+
+  const defaultVisibleColumnIds = React.useMemo<string[]>(() => {
+    const firstTwoAi = (boundTemplate?.fields ?? [])
+      .slice(0, 2)
+      .map((f) => `ai:${f.key}`);
+    return ["titleZh", "journal", "year", ...firstTwoAi, "analysisStatus"];
+  }, [boundTemplate]);
+
+  const [visibleColumnIds, setVisibleColumnIds] = React.useState<string[]>(
+    defaultVisibleColumnIds,
+  );
+
+  // Hydrate column preferences per project
+  const projectId = project?.id ?? null;
+  React.useEffect(() => {
+    if (!projectId) return;
+    const saved = loadTableVisibleColumns(projectId);
+    if (saved && saved.length > 0) {
+      setVisibleColumnIds(saved);
+    } else {
+      setVisibleColumnIds(defaultVisibleColumnIds);
+    }
+  }, [projectId, defaultVisibleColumnIds]);
+
+  const toggleColumnVisibility = (colId: string) => {
+    if (!project) return;
+    setVisibleColumnIds((prev) => {
+      const next = prev.includes(colId)
+        ? prev.filter((id) => id !== colId)
+        : [...prev, colId];
+      saveTableVisibleColumns(project.id, next);
+      return next;
+    });
   };
 
-  const previewMetricKeys = React.useMemo(
-    () =>
-      project.selectedMetrics.length > 0
-        ? project.selectedMetrics.slice(0, 4)
-        : ["sciif", "sciUp", "ccf", "xdu"],
-    [project.selectedMetrics],
-  );
+  const handleToggleDensity = (next: TableDensity) => {
+    setDensity(next);
+    saveTableDensity(next);
+  };
 
-  // Keyboard shortcuts: j/k or ArrowUp/ArrowDown to move, 1/2/3/0 to screen
-  const papersRef = React.useRef(papers);
-  papersRef.current = papers;
-  const selectedPaperIdRef = React.useRef(selectedPaperId);
-  selectedPaperIdRef.current = selectedPaperId;
+  const handleToggleScreeningMode = async (enabled: boolean) => {
+    try {
+      await updateSettings({ enableScreeningMode: enabled });
+      if (!enabled && (reviewFilter.screeningStatuses?.length ?? 0) > 0) {
+        setReviewFilter({ screeningStatuses: [] });
+      }
+    } catch (err) {
+      pushToast({
+        title: "切换初筛模式失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
+  };
 
+  // Debounce keyword search to backend
+  const prevKeywordRef = React.useRef(reviewFilter.keyword ?? "");
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (keywordDraft !== prevKeywordRef.current) {
+        prevKeywordRef.current = keywordDraft;
+        setReviewFilter({ keyword: keywordDraft });
+      }
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [keywordDraft, setReviewFilter]);
+
+  // Refetch papers whenever reviewFilter changes
+  const filterKey = JSON.stringify(reviewFilter);
+  const initialMountRef = React.useRef(true);
+  React.useEffect(() => {
+    if (initialMountRef.current) {
+      initialMountRef.current = false;
+      return;
+    }
+    void fetchPapersForActiveProject().catch(() => {});
+  }, [filterKey, fetchPapersForActiveProject]);
+
+  // Client-side quick refinement toggles (hasAbstract / hasTranslation / isEdited)
+  const displayedPapers = React.useMemo(() => {
+    return papers.filter((row) => {
+      if (onlyWithAbstract && !row.hasAbstract) return false;
+      if (onlyWithTranslation && !(row.titleZh || row.abstractZh)) return false;
+      if (onlyEdited && !row.isEdited && row.analysisStatus !== "manual_only") {
+        return false;
+      }
+      return true;
+    });
+  }, [papers, onlyWithAbstract, onlyWithTranslation, onlyEdited]);
+
+  // Keep focusedPaperId in sync with selectedPaperId or valid list
+  React.useEffect(() => {
+    if (selectedPaperId) {
+      setFocusedPaperId(selectedPaperId);
+    }
+  }, [selectedPaperId]);
+
+  const effectiveFocusedId = React.useMemo(() => {
+    if (
+      focusedPaperId &&
+      displayedPapers.some((p) => p.paperId === focusedPaperId)
+    ) {
+      return focusedPaperId;
+    }
+    return displayedPapers[0]?.paperId ?? null;
+  }, [focusedPaperId, displayedPapers]);
+
+  // Scroll container & virtualizer
+  const scrollParentRef = React.useRef<HTMLDivElement | null>(null);
+  const rowHeight = density === "compact" ? 44 : 74;
   const rowVirtualizer = useVirtualizer({
-    count: papers.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 102,
-    overscan: 10,
+    count: displayedPapers.length,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: () => rowHeight,
+    overscan: 8,
   });
 
+  // Keyboard shortcuts (j/k/↑/↓, Enter to open reader, 1/2/3/0 when screeningEnabled)
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (isEditableEventTarget(event.target)) return;
+      if (displayedPapers.length === 0) return;
 
-      const list = papersRef.current;
-      if (list.length === 0) return;
+      const key = event.key;
+      const lower = key.toLowerCase();
+      const idx = displayedPapers.findIndex(
+        (p) => p.paperId === effectiveFocusedId,
+      );
 
-      const currentId = selectedPaperIdRef.current;
-      const currentIdx = currentId
-        ? list.findIndex((p) => p.paperId === currentId)
-        : -1;
-
-      if (event.key === "ArrowDown" || event.key === "j") {
+      if (lower === "j" || key === "ArrowDown") {
         event.preventDefault();
-        const nextIdx =
-          currentIdx < 0 ? 0 : Math.min(list.length - 1, currentIdx + 1);
-        const nextPaper = list[nextIdx];
-        if (nextPaper) {
-          onSelectPaper(nextPaper.paperId);
+        const nextIdx = Math.min(displayedPapers.length - 1, idx + 1);
+        const target = displayedPapers[nextIdx];
+        if (target) {
+          setFocusedPaperId(target.paperId);
           rowVirtualizer.scrollToIndex(nextIdx, { align: "auto" });
         }
         return;
       }
 
-      if (event.key === "ArrowUp" || event.key === "k") {
+      if (lower === "k" || key === "ArrowUp") {
         event.preventDefault();
-        const prevIdx =
-          currentIdx <= 0 ? 0 : Math.max(0, currentIdx - 1);
-        const prevPaper = list[prevIdx];
-        if (prevPaper) {
-          onSelectPaper(prevPaper.paperId);
+        const prevIdx = Math.max(0, idx <= 0 ? 0 : idx - 1);
+        const target = displayedPapers[prevIdx];
+        if (target) {
+          setFocusedPaperId(target.paperId);
           rowVirtualizer.scrollToIndex(prevIdx, { align: "auto" });
         }
         return;
       }
 
-      if (!currentId) return;
-
-      const shortcutMap: Record<string, ScreeningStatus> = {
-        "1": "include",
-        "2": "exclude",
-        "3": "maybe",
-        "0": "unreviewed",
-      };
-      const targetStatus = shortcutMap[event.key];
-      if (targetStatus) {
+      if (key === "Enter" && effectiveFocusedId) {
         event.preventDefault();
-        onBulkScreening([currentId], targetStatus);
+        onOpenReader(effectiveFocusedId);
+        return;
+      }
+
+      if (screeningEnabled && effectiveFocusedId) {
+        const statusByKey: Record<string, ScreeningStatus> = {
+          "1": "include",
+          "2": "exclude",
+          "3": "maybe",
+          "0": "unreviewed",
+        };
+        const nextStatus = statusByKey[key];
+        if (nextStatus) {
+          event.preventDefault();
+          const currentIdx = displayedPapers.findIndex(
+            (p) => p.paperId === effectiveFocusedId,
+          );
+          void updateScreening([effectiveFocusedId], nextStatus).then(() => {
+            const afterPapers = useProjectStore.getState().papers;
+            if (
+              !afterPapers.some((p) => p.paperId === effectiveFocusedId) &&
+              afterPapers.length > 0
+            ) {
+              const adjIdx = Math.min(
+                Math.max(0, currentIdx),
+                afterPapers.length - 1,
+              );
+              setFocusedPaperId(afterPapers[adjIdx]?.paperId ?? null);
+            }
+          });
+        }
       }
     };
-
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onBulkScreening, onSelectPaper, rowVirtualizer]);
+  }, [
+    displayedPapers,
+    effectiveFocusedId,
+    onOpenReader,
+    rowVirtualizer,
+    screeningEnabled,
+    updateScreening,
+  ]);
 
-  const toggleScreeningPill = (status: ScreeningStatus | "all") => {
-    if (status === "all") {
-      onFilterChange({ screeningStatuses: [] });
-      return;
+  const selectedSet = React.useMemo(
+    () => new Set(selectedPaperIds),
+    [selectedPaperIds],
+  );
+  const allDisplayedSelected =
+    displayedPapers.length > 0 &&
+    displayedPapers.every((p) => selectedSet.has(p.paperId));
+
+  const toggleSelectAll = React.useCallback(() => {
+    if (allDisplayedSelected) {
+      clearPaperSelection();
+    } else {
+      setSelectedPaperIds(displayedPapers.map((p) => p.paperId));
     }
-    const curr = filter.screeningStatuses ?? [];
-    const exists = curr.includes(status);
-    onFilterChange({
-      screeningStatuses: exists
-        ? curr.filter((s) => s !== status)
-        : [...curr, status],
-    });
+  }, [
+    allDisplayedSelected,
+    clearPaperSelection,
+    displayedPapers,
+    setSelectedPaperIds,
+  ]);
+
+  const handleBatchScreening = async (status: ScreeningStatus) => {
+    if (selectedPaperIds.length === 0) return;
+    try {
+      await updateScreening(selectedPaperIds, status);
+      pushToast({
+        title: `已将 ${selectedPaperIds.length} 篇文献标记为「${getScreeningMeta(status).label}」`,
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "批量标记失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
   };
 
-  const columns = React.useMemo(
-    () =>
-      columnHelper.columns([
-        columnHelper.display({
-          id: "select",
-          header: () => (
-            <input
-              type="checkbox"
-              checked={allFilteredSelected}
-              onChange={(e) => {
-                if (e.target.checked) {
-                  onSelectAllFiltered(papers.map((p) => p.paperId));
-                } else {
-                  onClearSelection();
-                }
-              }}
-              aria-label="全选当前筛选文献"
-              className="h-3.5 w-3.5 rounded border-[var(--border-default)] accent-[var(--accent-primary)] cursor-pointer"
-            />
-          ),
-          cell: ({ row }) => {
-            const checked = selectedSet.has(row.original.paperId);
-            return (
-              <input
-                type="checkbox"
-                checked={checked}
-                onClick={(e) => e.stopPropagation()}
-                onChange={() => onToggleSelect(row.original.paperId)}
-                aria-label={`勾选 ${row.original.title}`}
-                className="h-3.5 w-3.5 rounded border-[var(--border-default)] accent-[var(--accent-primary)] cursor-pointer"
-              />
-            );
-          },
-        }),
-        columnHelper.accessor("title", {
-          header: "文献题录与核心期刊指标",
-          cell: ({ row }) => {
-            const paper = row.original;
-            const journal = paper.journalFull ?? paper.journalAbbr;
-            const metricBadges = previewMetricKeys
-              .map((k) => ({ key: k, val: paper.selectedMetricsValues[k] }))
-              .filter((x): x is { key: string; val: string } => Boolean(x.val));
+  const handleBatchRemove = async () => {
+    if (selectedPaperIds.length === 0) return;
+    try {
+      const removed = await removePapersFromActiveProject(selectedPaperIds);
+      pushToast({
+        title: `已从当前项目移除 ${removed} 篇文献`,
+        description: "全局文献主库与分析缓存已保留。",
+        variant: "default",
+      });
+    } catch (err) {
+      pushToast({
+        title: "移除文献失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
+  };
 
+  const showTitleZh = visibleColumnIds.includes("titleZh");
+  const showJournal = visibleColumnIds.includes("journal");
+  const showYear = visibleColumnIds.includes("year");
+  const showAnalysisStatus = visibleColumnIds.includes("analysisStatus");
+
+  const visibleAiFields = React.useMemo(
+    () =>
+      (boundTemplate?.fields ?? []).filter((f) =>
+        visibleColumnIds.includes(`ai:${f.key}`),
+      ),
+    [boundTemplate, visibleColumnIds],
+  );
+
+  const visibleStandaloneMetrics = React.useMemo(
+    () =>
+      (project?.selectedMetrics ?? []).filter((k) =>
+        visibleColumnIds.includes(`metric:${k}`),
+      ),
+    [project?.selectedMetrics, visibleColumnIds],
+  );
+
+  // Build TanStack Table columns dynamically
+  const columns = React.useMemo<
+    Array<ColumnDef<typeof features, ReviewPaperRowDto, unknown>>
+  >(() => {
+    const cols: Array<ColumnDef<typeof features, ReviewPaperRowDto, unknown>> = [
+      columnHelper.display({
+        id: "select",
+        header: () => (
+          <input
+            type="checkbox"
+            aria-label="全选当前列表"
+            className="h-3.5 w-3.5 accent-[var(--accent-primary)] cursor-pointer"
+            checked={allDisplayedSelected}
+            onChange={toggleSelectAll}
+          />
+        ),
+        cell: ({ row }) => (
+          <input
+            type="checkbox"
+            aria-label={`选择 ${row.original.title}`}
+            className="h-3.5 w-3.5 accent-[var(--accent-primary)] cursor-pointer"
+            checked={selectedSet.has(row.original.paperId)}
+            onClick={(e) => e.stopPropagation()}
+            onChange={() => togglePaperSelection(row.original.paperId)}
+          />
+        ),
+      }),
+      columnHelper.display({
+        id: "title",
+        header: () => "论文标题",
+        cell: ({ row }) => {
+          const item = row.original;
+          const authorsSummary =
+            item.authors.length > 0
+              ? item.authors.slice(0, 2).join(", ") +
+                (item.authors.length > 2 ? " et al." : "")
+              : "";
+          return (
+            <div className="min-w-0 py-0.5">
+              <div
+                className={cn(
+                  "truncate font-medium text-[var(--text-primary)]",
+                  density === "compact" ? "text-xs" : "text-[13px] leading-snug",
+                )}
+                title={item.title}
+              >
+                {item.title}
+              </div>
+              {density === "comfortable" && (
+                <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                  {showTitleZh && item.titleZh ? (
+                    <span
+                      className="truncate text-[var(--text-secondary)]"
+                      title={item.titleZh}
+                    >
+                      {item.titleZh}
+                    </span>
+                  ) : authorsSummary ? (
+                    <span className="truncate">{authorsSummary}</span>
+                  ) : null}
+                  <span className="shrink-0 text-[10px] opacity-75">
+                    {formatSourceTypeLabel(item.sourceType)}
+                  </span>
+                </div>
+              )}
+              {density === "compact" && showTitleZh && item.titleZh && (
+                <div
+                  className="truncate text-[10px] text-[var(--text-muted)]"
+                  title={item.titleZh}
+                >
+                  {item.titleZh}
+                </div>
+              )}
+            </div>
+          );
+        },
+      }),
+    ];
+
+    if (showJournal) {
+      cols.push(
+        columnHelper.display({
+          id: "journal",
+          header: () => "期刊 & 分区 / IF",
+          cell: ({ row }) => {
+            const item = row.original;
+            const journalName = item.journalFull || item.journalAbbr || "—";
+            const badges: string[] = [];
+            if (item.impactFactor !== null && item.impactFactor !== undefined) {
+              badges.push(`IF ${item.impactFactor.toFixed(1)}`);
+            }
+            for (const key of ["sciUp", "sci", "ccf", "xdu", "pku"]) {
+              const val = item.selectedMetricsValues?.[key];
+              if (val && badges.length < 3) {
+                badges.push(`${getMetricShortLabel(key, metricCatalog)} ${val}`);
+              }
+            }
             return (
               <div className="min-w-0">
-                <div className="line-clamp-1 text-[13px] font-medium leading-snug text-[var(--text-primary)]">
-                  {paper.title}
+                <div
+                  className="truncate text-xs text-[var(--text-primary)]"
+                  title={journalName}
+                >
+                  {journalName}
                 </div>
-                {paper.titleZh && (
-                  <div className="mt-0.5 line-clamp-1 text-[11.5px] leading-snug text-[var(--text-secondary)]">
-                    {paper.titleZh}
-                  </div>
-                )}
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)]">
-                  {paper.publicationYear && (
-                    <span className="font-mono-code font-medium text-[var(--text-secondary)]">
-                      {paper.publicationYear}
-                    </span>
-                  )}
-                  {journal && (
-                    <span className="max-w-[210px] truncate">{journal}</span>
-                  )}
-                  {paper.authors.length > 0 && (
-                    <span className="max-w-[180px] truncate">
-                      {paper.authors.slice(0, 2).join(", ")}
-                      {paper.authors.length > 2 ? " et al." : ""}
-                    </span>
-                  )}
-                  {paper.screeningNote && (
-                    <span
-                      className="inline-flex items-center gap-0.5 text-[var(--accent-primary)]"
-                      title={paper.screeningNote}
-                    >
-                      <StickyNote className="h-3 w-3" />
-                      备注
-                    </span>
-                  )}
-                </div>
-                {metricBadges.length > 0 && (
-                  <div className="mt-1 flex flex-wrap gap-1">
-                    {metricBadges.map((mb) => (
-                      <Badge
-                        key={mb.key}
-                        variant="secondary"
-                        className="px-1.5 py-0 text-[10px]"
+                {badges.length > 0 && (
+                  <div className="mt-0.5 flex flex-wrap gap-1">
+                    {badges.map((b) => (
+                      <span
+                        key={b}
+                        className="rounded bg-[var(--accent-soft)]/70 px-1.5 py-0 font-mono-code text-[10px] text-[var(--accent-soft-text)]"
                       >
-                        {getMetricShortLabel(mb.key, metricCatalog)} {mb.val}
-                      </Badge>
+                        {b}
+                      </span>
                     ))}
                   </div>
                 )}
@@ -304,146 +590,197 @@ export function PaperReviewTable({
             );
           },
         }),
-        columnHelper.accessor("screeningStatus", {
-          header: "初筛",
+      );
+    }
+
+    if (showYear) {
+      cols.push(
+        columnHelper.display({
+          id: "year",
+          header: () => "年份",
+          cell: ({ row }) => (
+            <span className="font-mono-code text-xs text-[var(--text-secondary)]">
+              {row.original.publicationYear ?? "—"}
+            </span>
+          ),
+        }),
+      );
+    }
+
+    for (const metricKey of visibleStandaloneMetrics) {
+      cols.push(
+        columnHelper.display({
+          id: `metric:${metricKey}`,
+          header: () => getMetricShortLabel(metricKey, metricCatalog),
+          cell: ({ row }) => (
+            <span className="font-mono-code text-xs text-[var(--text-secondary)]">
+              {row.original.selectedMetricsValues?.[metricKey] || "—"}
+            </span>
+          ),
+        }),
+      );
+    }
+
+    for (const field of visibleAiFields) {
+      cols.push(
+        columnHelper.display({
+          id: `ai:${field.key}`,
+          header: () => field.label,
           cell: ({ row }) => {
-            const meta = getScreeningMeta(row.original.screeningStatus);
+            const val = row.original.effectiveFields?.[field.key];
             return (
-              <Badge variant={meta.badgeVariant} className="text-[10px]">
+              <div
+                className={cn(
+                  "text-xs text-[var(--text-secondary)]",
+                  density === "compact" ? "truncate" : "line-clamp-2 leading-snug",
+                )}
+                title={val || ""}
+              >
+                {val || <span className="text-[var(--text-muted)]/60">—</span>}
+              </div>
+            );
+          },
+        }),
+      );
+    }
+
+    if (showAnalysisStatus) {
+      cols.push(
+        columnHelper.display({
+          id: "analysisStatus",
+          header: () => "分析状态",
+          cell: ({ row }) => {
+            const meta = getAnalysisStatusBadge(row.original);
+            return (
+              <Badge variant={meta.variant} className="text-[10px]">
                 {meta.label}
               </Badge>
             );
           },
         }),
-        columnHelper.accessor("analysisStatus", {
-          header: "状态与来源",
+      );
+    }
+
+    if (screeningEnabled) {
+      cols.push(
+        columnHelper.display({
+          id: "screeningStatus",
+          header: () => "初筛状态",
           cell: ({ row }) => {
-            const paper = row.original;
+            const item = row.original;
+            const meta = getScreeningMeta(item.screeningStatus);
+            const cycleOrder: ScreeningStatus[] = [
+              "include",
+              "maybe",
+              "exclude",
+              "unreviewed",
+            ];
+            const nextStatus =
+              cycleOrder[
+                (cycleOrder.indexOf(meta.value) + 1) % cycleOrder.length
+              ] ?? "unreviewed";
             return (
-              <div className="flex flex-col items-end gap-1">
-                <div className="flex items-center gap-1">
-                  <Badge variant="outline" className="text-[10px]">
-                    {formatSourceTypeLabel(paper.sourceType)}
-                  </Badge>
-                  {!paper.hasAbstract && (
-                    <Badge variant="warning" className="text-[10px]">
-                      无摘要
-                    </Badge>
-                  )}
-                </div>
-                <div className="flex items-center gap-1">
-                  <AnalysisBadge
-                    status={paper.analysisStatus}
-                    reusedFromCache={paper.reusedFromCache}
-                  />
-                  {paper.isEdited && (
-                    <span
-                      title="已人工修订字段"
-                      className="inline-flex h-4 w-4 items-center justify-center rounded bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                    >
-                      <Pencil className="h-2.5 w-2.5" />
-                    </span>
-                  )}
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void updateScreening([item.paperId], nextStatus);
+                }}
+                title="点击快速切换初筛状态"
+                className="cursor-pointer"
+              >
+                <Badge variant={meta.badgeVariant} className="text-[10px]">
+                  {meta.label}
+                </Badge>
+              </button>
             );
           },
         }),
-      ]),
-    [
-      allFilteredSelected,
-      metricCatalog,
-      onClearSelection,
-      onSelectAllFiltered,
-      onToggleSelect,
-      papers,
-      previewMetricKeys,
-      selectedSet,
-    ],
-  );
+      );
+    }
 
-  const table = useTable({
-    features: reviewTableFeatures,
-    data: papers,
+    return cols;
+  }, [
+    allDisplayedSelected,
+    density,
+    metricCatalog,
+    screeningEnabled,
+    selectedSet,
+    showAnalysisStatus,
+    showJournal,
+    showTitleZh,
+    showYear,
+    togglePaperSelection,
+    toggleSelectAll,
+    updateScreening,
+    visibleAiFields,
+    visibleStandaloneMetrics,
+  ]);
+
+  const table = useTable<typeof features, ReviewPaperRowDto>({
+    features,
+    data: displayedPapers,
     columns,
-    getRowId: (row) => row.paperId,
   });
 
   const rows = table.getRowModel().rows;
-  const virtualItems = rowVirtualizer.getVirtualItems();
+  const activeFilterCount =
+    countActiveReviewFilters(reviewFilter) +
+    (onlyWithAbstract ? 1 : 0) +
+    (onlyWithTranslation ? 1 : 0) +
+    (onlyEdited ? 1 : 0);
 
-  const screeningCounts: Record<ScreeningStatus, number> = {
-    include: project.includeCount,
-    exclude: project.excludeCount,
-    maybe: project.maybeCount,
-    unreviewed: project.unreviewedCount,
+  const toggleScreeningPill = (status: ScreeningStatus | "all") => {
+    if (status === "all") {
+      setReviewFilter({ screeningStatuses: [] });
+      return;
+    }
+    const current = reviewFilter.screeningStatuses ?? [];
+    const exists = current.includes(status);
+    setReviewFilter({
+      screeningStatuses: exists ? [] : [status],
+    });
   };
 
+  if (!project) return null;
+
   return (
-    <div className="relative flex min-h-[420px] flex-col overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)]">
-      {/* Row 1: Search, Screening Pills, Sort & Advanced Toggle */}
-      <div className="space-y-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {/* ── Single-Row Compact Toolbar ── */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[200px] flex-1">
+          {/* Search Input */}
+          <div className="relative w-56 sm:w-64">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <Input
-              value={filter.keyword ?? ""}
-              onChange={(e) => onFilterChange({ keyword: e.target.value })}
-              placeholder="搜索标题/译文、作者、期刊、摘要、DOI、PMID、备注或提取结果…"
-              className="h-8 pl-8 text-xs"
+              value={keywordDraft}
+              onChange={(e) => setKeywordDraft(e.target.value)}
+              placeholder="搜索标题、译文、作者、期刊、摘要…"
+              className="h-8 pl-8 pr-7 text-xs"
             />
-          </div>
-
-          <div className="flex items-center gap-1">
-            <div className="w-32">
-              <Select
-                value={filter.sortBy ?? "imported_at"}
-                onValueChange={(val) =>
-                  onFilterChange({ sortBy: val as ReviewSortBy })
-                }
+            {keywordDraft && (
+              <button
+                type="button"
+                onClick={() => {
+                  setKeywordDraft("");
+                  prevKeywordRef.current = "";
+                  setReviewFilter({ keyword: "" });
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                aria-label="清空搜索"
               >
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {REVIEW_SORT_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              className="h-8 w-8"
-              title={
-                (filter.sortDir ?? "desc") === "desc"
-                  ? "当前降序（点击切换升序）"
-                  : "当前升序（点击切换降序）"
-              }
-              onClick={() =>
-                onFilterChange({
-                  sortDir: (filter.sortDir ?? "desc") === "desc" ? "asc" : "desc",
-                })
-              }
-            >
-              {(filter.sortDir ?? "desc") === "desc" ? (
-                <ArrowDown className="h-3.5 w-3.5" />
-              ) : (
-                <ArrowUp className="h-3.5 w-3.5" />
-              )}
-            </Button>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
 
+          {/* Multi-dim Filter Toggle */}
           <Button
             type="button"
-            variant={showAdvanced || activeFilterCount > 0 ? "secondary" : "outline"}
+            variant={filtersOpen || activeFilterCount > 0 ? "soft" : "outline"}
             size="sm"
             className="h-8 text-xs"
-            onClick={() => setShowAdvanced((v) => !v)}
+            onClick={() => setFiltersOpen((v) => !v)}
           >
             <Filter className="h-3.5 w-3.5" />
             多维筛选
@@ -454,466 +791,640 @@ export function PaperReviewTable({
             )}
           </Button>
 
-          {activeFilterCount > 0 && (
+          {/* Sort Select + Direction */}
+          <div className="flex items-center gap-1">
+            <Select
+              value={reviewFilter.sortBy ?? "imported_at"}
+              onValueChange={(v) =>
+                setReviewFilter({ sortBy: v as ReviewSortBy })
+              }
+            >
+              <SelectTrigger className="h-8 w-32 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {REVIEW_SORT_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <Button
               type="button"
-              variant="ghost"
-              size="sm"
-              className="h-8 text-xs text-[var(--text-muted)]"
-              onClick={onResetFilter}
+              variant="outline"
+              size="icon"
+              className="h-8 w-8"
+              onClick={() =>
+                setReviewFilter({
+                  sortDir: reviewFilter.sortDir === "asc" ? "desc" : "asc",
+                })
+              }
+              aria-label="切换排序方向"
+              title={reviewFilter.sortDir === "asc" ? "当前升序" : "当前降序"}
             >
-              <RotateCcw className="h-3 w-3" />
-              重置
+              {reviewFilter.sortDir === "asc" ? (
+                <ArrowUp className="h-3.5 w-3.5" />
+              ) : (
+                <ArrowDown className="h-3.5 w-3.5" />
+              )}
             </Button>
-          )}
+          </div>
         </div>
 
-        {/* Screening Quick Filter Pills */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
+        {/* Right Controls: Density + Columns + Optional Screening Toggle + Export */}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Density Toggle */}
+          <div
+            className="inline-flex rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)]/50 p-0.5"
+            role="group"
+            aria-label="表格密度"
+          >
             <button
               type="button"
-              onClick={() => toggleScreeningPill("all")}
+              onClick={() => handleToggleDensity("comfortable")}
               className={cn(
-                "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
-                (filter.screeningStatuses?.length ?? 0) === 0
-                  ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                  : "border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]",
+                "inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+                density === "comfortable"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
               )}
+              title="舒适双行密度"
             >
-              全部 ({project.paperCount})
+              <Rows2 className="h-3 w-3" />
+              舒适
             </button>
-            {SCREENING_STATUS_OPTIONS.map((opt) => {
-              const active = (filter.screeningStatuses ?? []).includes(opt.value);
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => toggleScreeningPill(opt.value)}
-                  className={cn(
-                    "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
-                    active
-                      ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                      : "border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  {opt.label} ({screeningCounts[opt.value]})
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              onClick={() => handleToggleDensity("compact")}
+              className={cn(
+                "inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+                density === "compact"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+              )}
+              title="紧凑单行密度"
+            >
+              <Rows3 className="h-3 w-3" />
+              紧凑
+            </button>
           </div>
-          <span className="text-[11px] text-[var(--text-muted)]">
-            当前显示 {papers.length} / {project.paperCount} 篇
-          </span>
-        </div>
 
-        {/* Collapsible Advanced Multi-Dim Filters */}
-        {showAdvanced && (
-          <div className="grid grid-cols-1 gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 p-2.5 sm:grid-cols-2 xl:grid-cols-4">
-            {/* Analysis Status */}
-            <div className="space-y-1">
-              <label className="text-[10px] font-medium text-[var(--text-muted)]">
-                AI 分析状态
+          {/* Column Picker Button */}
+          <Button
+            ref={columnsBtnRef}
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 text-xs"
+            onClick={() => setColumnsPopoverOpen((v) => !v)}
+          >
+            <Columns3 className="h-3.5 w-3.5" />
+            列设置
+          </Button>
+
+          {/* Optional Screening Mode Toggle (OFF by default) */}
+          <label className="flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)]/40 px-2.5 py-1 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+            <span>初筛模式</span>
+            <Switch
+              checked={screeningEnabled}
+              onCheckedChange={(v) => void handleToggleScreeningMode(v)}
+              aria-label="切换初筛模式"
+            />
+          </label>
+
+          {/* Quick Export */}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 text-xs"
+            onClick={onGoToExport}
+          >
+            <Download className="h-3.5 w-3.5" />
+            导出
+          </Button>
+        </div>
+      </div>
+
+      {/* ── Collapsible Multi-Dimensional Filter Panel ── */}
+      {filtersOpen && (
+        <div className="shrink-0 space-y-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 px-4 py-3 text-xs">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                分析状态
               </label>
               <Select
-                value={filter.analysisStatuses?.[0] ?? "all"}
-                onValueChange={(val) =>
-                  onFilterChange({
-                    analysisStatuses: val === "all" ? [] : [val],
+                value={reviewFilter.analysisStatuses?.[0] ?? "all"}
+                onValueChange={(v) =>
+                  setReviewFilter({
+                    analysisStatuses: v === "all" ? [] : [v],
                   })
                 }
               >
                 <SelectTrigger className="h-7 text-xs">
-                  <SelectValue placeholder="全部状态" />
+                  <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">全部状态</SelectItem>
-                  {ANALYSIS_STATUS_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
+                  {ANALYSIS_STATUS_OPTIONS.map((o) => (
+                    <SelectItem key={o.value} value={o.value}>
+                      {o.label}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
 
-            {/* Source Type */}
-            <div className="space-y-1">
-              <label className="text-[10px] font-medium text-[var(--text-muted)]">
-                文献来源
-              </label>
-              <Select
-                value={filter.sourceTypes?.[0] ?? "all"}
-                onValueChange={(val) =>
-                  onFilterChange({
-                    sourceTypes: val === "all" ? [] : [val],
-                  })
-                }
-              >
-                <SelectTrigger className="h-7 text-xs">
-                  <SelectValue placeholder="全部来源" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">全部来源</SelectItem>
-                  {sourceKeys.map((src) => (
-                    <SelectItem key={src} value={src}>
-                      {formatSourceTypeLabel(src)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            {/* Year Range + Min IF */}
-            <div className="space-y-1">
-              <label className="text-[10px] font-medium text-[var(--text-muted)]">
-                年份区间 & 最低 IF
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                发表年份范围
               </label>
               <div className="flex items-center gap-1">
                 <Input
                   type="number"
-                  placeholder="起年"
-                  value={filter.yearMin ?? ""}
+                  placeholder="起"
+                  className="h-7 font-mono-code text-xs"
+                  value={reviewFilter.yearMin ?? ""}
                   onChange={(e) =>
-                    onFilterChange({
+                    setReviewFilter({
                       yearMin: e.target.value ? Number(e.target.value) : null,
                     })
                   }
-                  className="h-7 px-2 text-xs"
                 />
-                <span className="text-[10px] text-[var(--text-muted)]">-</span>
+                <span className="text-[var(--text-muted)]">–</span>
                 <Input
                   type="number"
-                  placeholder="止年"
-                  value={filter.yearMax ?? ""}
+                  placeholder="止"
+                  className="h-7 font-mono-code text-xs"
+                  value={reviewFilter.yearMax ?? ""}
                   onChange={(e) =>
-                    onFilterChange({
+                    setReviewFilter({
                       yearMax: e.target.value ? Number(e.target.value) : null,
                     })
                   }
-                  className="h-7 px-2 text-xs"
-                />
-                <Input
-                  type="number"
-                  step="0.5"
-                  placeholder="IF≥"
-                  value={filter.minImpactFactor ?? ""}
-                  onChange={(e) =>
-                    onFilterChange({
-                      minImpactFactor: e.target.value
-                        ? Number(e.target.value)
-                        : null,
-                    })
-                  }
-                  className="h-7 w-16 px-2 text-xs"
                 />
               </div>
             </div>
 
-            {/* EasyScholar Metric Filter */}
-            <div className="space-y-1">
-              <label className="text-[10px] font-medium text-[var(--text-muted)]">
-                EasyScholar 指标匹配（含 19 所高校）
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                最低影响因子 (IF ≥)
+              </label>
+              <Input
+                type="number"
+                step="0.5"
+                min="0"
+                placeholder="如 5.0"
+                className="h-7 font-mono-code text-xs"
+                value={reviewFilter.minImpactFactor ?? ""}
+                onChange={(e) =>
+                  setReviewFilter({
+                    minImpactFactor: e.target.value
+                      ? Number(e.target.value)
+                      : null,
+                  })
+                }
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                EasyScholar 指标筛选
               </label>
               <div className="flex items-center gap-1">
                 <Select
-                  value={activeMetricFilter.key || "none"}
-                  onValueChange={(val) => {
-                    if (val === "none") {
-                      onFilterChange({ metricFilters: [] });
-                    } else {
-                      onFilterChange({
-                        metricFilters: [
-                          { key: val, query: activeMetricFilter.query },
-                        ],
-                      });
-                    }
+                  value={metricFilterKey || "__none__"}
+                  onValueChange={(v) => {
+                    const nextKey = v === "__none__" ? "" : v;
+                    setMetricFilterKey(nextKey);
+                    setReviewFilter({
+                      metricFilters:
+                        nextKey && metricFilterQuery.trim()
+                          ? [{ key: nextKey, query: metricFilterQuery.trim() }]
+                          : [],
+                    });
                   }}
                 >
-                  <SelectTrigger className="h-7 w-28 text-xs">
-                    <SelectValue placeholder="选指标" />
+                  <SelectTrigger className="h-7 w-28 text-[11px]">
+                    <SelectValue placeholder="指标" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="none">不限指标</SelectItem>
-                    {metricCatalog.map((m) => (
+                    <SelectItem value="__none__">不限</SelectItem>
+                    {metricCatalog.slice(0, 20).map((m) => (
                       <SelectItem key={m.key} value={m.key}>
-                        {m.label}
+                        {getMetricShortLabel(m.key, metricCatalog)}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
                 <Input
-                  placeholder="如 1区 / A / A类"
-                  disabled={!activeMetricFilter.key}
-                  value={activeMetricFilter.query}
-                  onChange={(e) =>
-                    onFilterChange({
-                      metricFilters: activeMetricFilter.key
-                        ? [
-                            {
-                              key: activeMetricFilter.key,
-                              query: e.target.value,
-                            },
-                          ]
-                        : [],
-                    })
-                  }
-                  className="h-7 flex-1 px-2 text-xs"
+                  placeholder="如 Q1 / 1区"
+                  className="h-7 text-xs"
+                  value={metricFilterQuery}
+                  onChange={(e) => {
+                    const q = e.target.value;
+                    setMetricFilterQuery(q);
+                    setReviewFilter({
+                      metricFilters:
+                        metricFilterKey && q.trim()
+                          ? [{ key: metricFilterKey, query: q.trim() }]
+                          : [],
+                    });
+                  }}
                 />
               </div>
             </div>
-          </div>
-        )}
-      </div>
 
-      {/* Table Header */}
-      <div className="grid grid-cols-[36px_minmax(0,1fr)_76px_138px] items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-3.5 py-2 text-[11px] font-medium text-[var(--text-muted)]">
-        {table.getHeaderGroups()[0]?.headers.map((header, idx) => (
-          <div
-            key={header.id}
-            className={cn(
-              idx === 2 && "text-center",
-              idx === 3 && "text-right",
-            )}
-          >
-            {header.isPlaceholder ? null : <table.FlexRender header={header} />}
+            <div className="flex flex-col justify-end">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyWithAbstract}
+                    onChange={(e) => setOnlyWithAbstract(e.target.checked)}
+                    className="accent-[var(--accent-primary)]"
+                  />
+                  <span>有摘要</span>
+                </label>
+                <label className="flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyWithTranslation}
+                    onChange={(e) => setOnlyWithTranslation(e.target.checked)}
+                    className="accent-[var(--accent-primary)]"
+                  />
+                  <span>有译文</span>
+                </label>
+                <label className="flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyEdited}
+                    onChange={(e) => setOnlyEdited(e.target.checked)}
+                    className="accent-[var(--accent-primary)]"
+                  />
+                  <span>已修订</span>
+                </label>
+                {activeFilterCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKeywordDraft("");
+                      prevKeywordRef.current = "";
+                      setMetricFilterKey("");
+                      setMetricFilterQuery("");
+                      setOnlyWithAbstract(false);
+                      setOnlyWithTranslation(false);
+                      setOnlyEdited(false);
+                      resetReviewFilter();
+                    }}
+                    className="ml-auto text-[11px] text-[var(--accent-primary)] hover:underline cursor-pointer"
+                  >
+                    重置筛选
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
-        ))}
-      </div>
+        </div>
+      )}
 
-      {/* Virtualized Body */}
-      <div
-        ref={scrollContainerRef}
-        className="flex-1 overflow-y-auto"
-      >
-        {loading ? (
-          <div className="flex items-center justify-center py-12 text-xs text-[var(--text-muted)]">
-            <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--accent-primary)]" />
-            正在加载项目文献…
+      {/* ── Optional Screening Pills Bar (ONLY shown when screeningEnabled === true) ── */}
+      {screeningEnabled && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/30 px-4 py-1.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ScreeningPill
+              active={(reviewFilter.screeningStatuses?.length ?? 0) === 0}
+              label="全部"
+              count={project.paperCount}
+              onClick={() => toggleScreeningPill("all")}
+            />
+            <ScreeningPill
+              active={
+                reviewFilter.screeningStatuses?.includes("unreviewed") ?? false
+              }
+              label="未筛 (0)"
+              count={project.unreviewedCount}
+              onClick={() => toggleScreeningPill("unreviewed")}
+            />
+            <ScreeningPill
+              active={
+                reviewFilter.screeningStatuses?.includes("include") ?? false
+              }
+              label="纳入 (1)"
+              count={project.includeCount}
+              onClick={() => toggleScreeningPill("include")}
+            />
+            <ScreeningPill
+              active={
+                reviewFilter.screeningStatuses?.includes("maybe") ?? false
+              }
+              label="待定 (3)"
+              count={project.maybeCount}
+              onClick={() => toggleScreeningPill("maybe")}
+            />
+            <ScreeningPill
+              active={
+                reviewFilter.screeningStatuses?.includes("exclude") ?? false
+              }
+              label="排除 (2)"
+              count={project.excludeCount}
+              onClick={() => toggleScreeningPill("exclude")}
+            />
           </div>
-        ) : rows.length === 0 ? (
-          <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
-            <FileText className="h-8 w-8 text-[var(--text-muted)]" />
-            <h3 className="mt-3 text-sm font-semibold">
-              {project.paperCount === 0
-                ? "该项目尚未纳入文献"
-                : "没有符合当前筛选条件的文献"}
-            </h3>
-            <p className="mt-1 max-w-md text-xs text-[var(--text-muted)]">
-              {project.paperCount === 0
-                ? "前往「检索与导入」通过 PubMed 在线分片下载，或拖入 Web of Science / PubMed / ScienceDirect / RIS / BibTeX 文件。"
-                : "尝试清空关键词或点击右上角「重置」恢复全部文献。"}
-            </p>
-            {project.paperCount === 0 && (
-              <Button size="sm" className="mt-4" onClick={onGoToSearch}>
-                前往检索与导入
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
-        ) : (
-          <div
-            style={{
-              height: `${rowVirtualizer.getTotalSize()}px`,
-              position: "relative",
-              width: "100%",
-            }}
-          >
-            {virtualItems.map((virtualRow) => {
-              const row = rows[virtualRow.index];
-              if (!row) return null;
-              const paper = row.original;
-              const isSelected = paper.paperId === selectedPaperId;
-              const isChecked = selectedSet.has(paper.paperId);
+          <span className="hidden text-[11px] text-[var(--text-muted)] md:inline">
+            快捷键：j/k 上下行 · Enter 打开详情 · 1 纳入 · 2 排除 · 3 待定 · 0 重置
+          </span>
+        </div>
+      )}
 
-              return (
-                <div
-                  key={row.id}
-                  data-index={virtualRow.index}
-                  ref={rowVirtualizer.measureElement}
-                  role="row"
-                  tabIndex={0}
-                  onClick={() => onSelectPaper(paper.paperId)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onSelectPaper(paper.paperId);
-                    }
-                  }}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    transform: `translateY(${virtualRow.start}px)`,
-                  }}
-                  className={cn(
-                    "grid grid-cols-[36px_minmax(0,1fr)_76px_138px] items-center gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5 text-left transition-colors cursor-pointer outline-none",
-                    isSelected
-                      ? "bg-[var(--accent-soft)]/70"
-                      : isChecked
-                        ? "bg-[var(--bg-subtle)]/70"
-                        : "hover:bg-[var(--bg-hover)]/50",
-                  )}
-                >
-                  {row.getAllCells().map((cell, idx) => (
-                    <div
-                      key={cell.id}
-                      className={cn(
-                        idx === 2 && "flex justify-center",
-                        idx === 3 && "flex justify-end",
-                      )}
-                    >
-                      <table.FlexRender cell={cell} />
-                    </div>
-                  ))}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Floating Bulk Action Bar */}
+      {/* ── Bulk Selection Bar (when rows checked) ── */}
       {selectedPaperIds.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--accent-primary)]/30 bg-[var(--accent-soft)]/90 px-3.5 py-2 backdrop-blur-sm">
-          <div className="flex items-center gap-2 text-xs font-medium text-[var(--accent-primary)]">
-            <span>已勾选 {selectedPaperIds.length} 篇文献</span>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--accent-primary)]/30 bg-[var(--accent-soft)]/50 px-4 py-1.5 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="font-medium text-[var(--accent-soft-text)]">
+              已勾选 {selectedPaperIds.length} 篇文献
+            </span>
             <button
               type="button"
-              onClick={onClearSelection}
-              className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]/70 cursor-pointer"
+              onClick={clearPaperSelection}
+              className="text-[11px] text-[var(--text-muted)] hover:underline cursor-pointer"
             >
-              取消选择
+              取消勾选
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
+            {screeningEnabled &&
+              SCREENING_STATUS_OPTIONS.map((opt) => (
+                <Button
+                  key={opt.value}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-[11px]"
+                  onClick={() => void handleBatchScreening(opt.value)}
+                >
+                  标记为{opt.label}
+                </Button>
+              ))}
             <Button
               type="button"
-              size="sm"
-              variant="secondary"
-              className="h-7 text-[11px]"
-              onClick={() => onBulkScreening(selectedPaperIds, "include")}
-            >
-              <Check className="h-3 w-3 text-[var(--status-success)]" />
-              标为纳入
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              className="h-7 text-[11px]"
-              onClick={() => onBulkScreening(selectedPaperIds, "exclude")}
-            >
-              <X className="h-3 w-3 text-[var(--status-danger)]" />
-              标为排除
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              className="h-7 text-[11px]"
-              onClick={() => onBulkScreening(selectedPaperIds, "maybe")}
-            >
-              <HelpCircle className="h-3 w-3 text-[var(--status-warning)]" />
-              标为待定
-            </Button>
-            <Button
-              type="button"
-              size="sm"
               variant="outline"
-              className="h-7 text-[11px]"
-              onClick={() => onBulkScreening(selectedPaperIds, "unreviewed")}
-            >
-              重置未筛
-            </Button>
-            <Button
-              type="button"
               size="sm"
-              variant="default"
               className="h-7 text-[11px]"
-              onClick={onExportSelected}
+              onClick={onGoToExport}
             >
               <Download className="h-3 w-3" />
-              导出勾选
+              导出所选
             </Button>
             <Button
               type="button"
-              size="sm"
               variant="ghost"
-              className="h-7 text-[11px] text-[var(--status-danger)] hover:text-[var(--status-danger)]"
-              onClick={() => onBulkRemove(selectedPaperIds)}
+              size="sm"
+              className="h-7 text-[11px] text-[var(--status-danger)]"
+              onClick={() => void handleBatchRemove()}
             >
               <Trash2 className="h-3 w-3" />
-              移出
+              移出项目
             </Button>
           </div>
         </div>
       )}
 
-      {/* Subtle Keyboard Shortcuts Legend */}
-      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/30 px-3.5 py-1.5 text-[10px] text-[var(--text-muted)]">
-        <span>
-          快捷键：<kbd className="font-mono-code">↑/↓</kbd> 或{" "}
-          <kbd className="font-mono-code">j/k</kbd> 切换 ·{" "}
-          <kbd className="font-mono-code">1</kbd> 纳入 ·{" "}
-          <kbd className="font-mono-code">2</kbd> 排除 ·{" "}
-          <kbd className="font-mono-code">3</kbd> 待定 ·{" "}
-          <kbd className="font-mono-code">0</kbd> 未筛
-        </span>
-        <span>虚拟滚动已启用</span>
+      {/* ── Main Full-Width Virtualized Table Canvas (Single Scroll Container) ── */}
+      <div
+        ref={scrollParentRef}
+        className="relative min-h-0 flex-1 overflow-auto"
+      >
+        {papersLoading && displayedPapers.length === 0 ? (
+          <div className="flex h-full items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)]" />
+            正在加载项目文献…
+          </div>
+        ) : displayedPapers.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center">
+            <Sparkles className="h-7 w-7 text-[var(--text-muted)]/60" />
+            <p className="text-sm font-medium">
+              {project.paperCount === 0
+                ? "当前项目还没有文献"
+                : "没有符合当前筛选条件的文献"}
+            </p>
+            <p className="max-w-sm text-xs text-[var(--text-muted)]">
+              {project.paperCount === 0
+                ? "前往「步骤 1 · 文献采集」从 PubMed 下载或导入本地文献文件。"
+                : "尝试清空搜索词或重置多维筛选条件。"}
+            </p>
+            {project.paperCount === 0 ? (
+              <Button
+                type="button"
+                size="sm"
+                className="mt-1"
+                onClick={onGoToIngest}
+              >
+                前往文献采集
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-1"
+                onClick={() => {
+                  setKeywordDraft("");
+                  prevKeywordRef.current = "";
+                  setOnlyWithAbstract(false);
+                  setOnlyWithTranslation(false);
+                  setOnlyEdited(false);
+                  resetReviewFilter();
+                }}
+              >
+                清空所有筛选
+              </Button>
+            )}
+          </div>
+        ) : (
+          <div className="min-w-full">
+            {/* Sticky Header Row */}
+            <div className="sticky top-0 z-10 flex border-b border-[var(--border-default)] bg-[var(--bg-subtle)] text-[11px] font-semibold text-[var(--text-muted)]">
+              {table.getHeaderGroups().map((headerGroup) =>
+                headerGroup.headers.map((header) => {
+                  const isTitle = header.id === "title";
+                  const colW = getColumnWidth(header.id);
+                  return (
+                    <div
+                      key={header.id}
+                      style={{
+                        width: isTitle ? undefined : colW,
+                        minWidth: isTitle ? 280 : colW,
+                        flex: isTitle ? "1 1 320px" : "0 0 auto",
+                      }}
+                      className="flex items-center px-3 py-2"
+                    >
+                      {header.isPlaceholder ? null : (
+                        <table.FlexRender header={header} />
+                      )}
+                    </div>
+                  );
+                }),
+              )}
+            </div>
+
+            {/* Virtualized Rows */}
+            <div
+              style={{
+                height: `${rowVirtualizer.getTotalSize()}px`,
+                position: "relative",
+                width: "100%",
+              }}
+            >
+              {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                const row = rows[virtualRow.index];
+                if (!row) return null;
+                const item = row.original;
+                const isFocused = item.paperId === effectiveFocusedId;
+                const isChecked = selectedSet.has(item.paperId);
+
+                return (
+                  <div
+                    key={row.id}
+                    data-paper-id={item.paperId}
+                    onClick={() => {
+                      setFocusedPaperId(item.paperId);
+                      onOpenReader(item.paperId);
+                    }}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      height: `${virtualRow.size}px`,
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className={cn(
+                      "flex items-center border-b border-[var(--border-subtle)] transition-colors cursor-pointer",
+                      isChecked
+                        ? "bg-[var(--accent-soft)]/35"
+                        : isFocused
+                          ? "bg-[var(--bg-hover)]/75"
+                          : "hover:bg-[var(--bg-hover)]/50",
+                    )}
+                  >
+                    {row.getAllCells().map((cell) => {
+                      const isTitle = cell.column.id === "title";
+                      const colW = getColumnWidth(cell.column.id);
+                      return (
+                        <div
+                          key={cell.id}
+                          style={{
+                            width: isTitle ? undefined : colW,
+                            minWidth: isTitle ? 280 : colW,
+                            flex: isTitle ? "1 1 320px" : "0 0 auto",
+                          }}
+                          className="overflow-hidden px-3"
+                        >
+                          <table.FlexRender cell={cell} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Footer Status Bar */}
+      <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-1.5 text-[11px] text-[var(--text-muted)]">
+        <span>
+          显示 <strong className="font-mono-code">{displayedPapers.length}</strong>{" "}
+          / {project.paperCount} 篇文献 · 点击任意行打开双栏详情大弹窗
+        </span>
+        <span className="hidden sm:inline">
+          模板：{boundTemplate ? `${boundTemplate.name} (v${boundTemplate.version})` : "未绑定"}
+        </span>
+      </div>
+
+      {/* Column Visibility Popover (Portal) */}
+      <PopoverPortal
+        open={columnsPopoverOpen}
+        onOpenChange={setColumnsPopoverOpen}
+        anchorRef={columnsBtnRef}
+        align="end"
+        side="bottom"
+        role="dialog"
+        className="w-64 p-3"
+      >
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold">自定义显示列</span>
+            <button
+              type="button"
+              onClick={() => {
+                setVisibleColumnIds(defaultVisibleColumnIds);
+                saveTableVisibleColumns(project.id, defaultVisibleColumnIds);
+              }}
+              className="text-[11px] text-[var(--accent-primary)] hover:underline cursor-pointer"
+            >
+              恢复默认
+            </button>
+          </div>
+          <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
+            {columnOptions.map((opt) => {
+              const checked = visibleColumnIds.includes(opt.id);
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => toggleColumnVisibility(opt.id)}
+                  className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <span className="truncate">{opt.label}</span>
+                  <span
+                    className={cn(
+                      "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
+                      checked
+                        ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white"
+                        : "border-[var(--border-strong)]",
+                    )}
+                  >
+                    {checked && <Check className="h-3 w-3" />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </PopoverPortal>
     </div>
   );
 }
 
-function AnalysisBadge({
-  status,
-  reusedFromCache,
+function ScreeningPill({
+  active,
+  label,
+  count,
+  onClick,
 }: {
-  status: string;
-  reusedFromCache: boolean;
+  active: boolean;
+  label: string;
+  count: number;
+  onClick: () => void;
 }) {
-  if (status === "reused_cache" || (status === "succeeded" && reusedFromCache)) {
-    return (
-      <Badge variant="success" className="text-[10px]">
-        <Sparkles className="h-2.5 w-2.5" />
-        缓存复用
-      </Badge>
-    );
-  }
-  if (status === "succeeded") {
-    return (
-      <Badge variant="success" className="text-[10px]">
-        已分析
-      </Badge>
-    );
-  }
-  if (status === "unknown_billed") {
-    return (
-      <Badge variant="warning" className="text-[10px]">
-        结果未知
-      </Badge>
-    );
-  }
-  if (status === "failed") {
-    return (
-      <Badge variant="danger" className="text-[10px]">
-        分析失败
-      </Badge>
-    );
-  }
-  if (status === "running") {
-    return (
-      <Badge variant="default" className="text-[10px]">
-        <Loader2 className="h-2.5 w-2.5 animate-spin" />
-        运行中
-      </Badge>
-    );
-  }
   return (
-    <Badge variant="secondary" className="text-[10px]">
-      待分析
-    </Badge>
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+        active
+          ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-soft-text)]"
+          : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]",
+      )}
+    >
+      <span>{label}</span>
+      <span className="font-mono-code text-[10px] opacity-80">{count}</span>
+    </button>
   );
 }

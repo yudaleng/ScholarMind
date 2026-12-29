@@ -13,13 +13,13 @@ import {
 } from "@/components/ui/dialog";
 import { ToastProvider } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { DashboardPage } from "@/features/dashboard/DashboardPage";
 import { AppShell } from "@/features/layout/AppShell";
 import { UpdateDialog } from "@/features/layout/UpdateDialog";
 import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
-import { SearchImportPage } from "@/features/search/SearchImportPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
 import { TemplatesPage } from "@/features/templates/TemplatesPage";
-import { WorkspacePage } from "@/features/workspace/WorkspacePage";
+import { ProjectWorkspacePage } from "@/features/workspace/ProjectWorkspacePage";
 import { api } from "@/lib/tauri";
 import { useAppStore } from "@/stores/useAppStore";
 import { useProjectStore } from "@/stores/useProjectStore";
@@ -34,10 +34,12 @@ export function App() {
     settings,
     bootstrap,
     loadMetricCatalog,
+    loadDashboardSummary,
     checkForUpdates,
   } = useAppStore();
   const {
     loadProjects,
+    loadActiveDownloads,
     refreshActiveProject,
     setDownloadProgress,
     applyBatchSnapshot,
@@ -55,27 +57,25 @@ export function App() {
     if (initialized) {
       void loadProjects().catch(() => {});
       void loadMetricCatalog().catch(() => {});
-    }
-  }, [initialized, loadProjects, loadMetricCatalog]);
-
-  // Silent background update check on launch (only when enabled + feed URL configured; backend enforces 24h throttle)
-  const updateCheckedRef = React.useRef(false);
-  React.useEffect(() => {
-    if (
-      initialized &&
-      !updateCheckedRef.current &&
-      settings.autoCheckUpdates &&
-      settings.updateFeedUrl.trim().length > 0
-    ) {
-      updateCheckedRef.current = true;
-      void checkForUpdates(false).catch(() => {});
+      void loadActiveDownloads().catch(() => {});
+      void loadDashboardSummary().catch(() => {});
     }
   }, [
     initialized,
-    settings.autoCheckUpdates,
-    settings.updateFeedUrl,
-    checkForUpdates,
+    loadProjects,
+    loadMetricCatalog,
+    loadActiveDownloads,
+    loadDashboardSummary,
   ]);
+
+  // Silent background update check on launch (uses official yudaleng/ScholarMind feed when updateFeedUrl is empty; backend enforces 24h throttle)
+  const updateCheckedRef = React.useRef(false);
+  React.useEffect(() => {
+    if (initialized && !updateCheckedRef.current && settings.autoCheckUpdates) {
+      updateCheckedRef.current = true;
+      void checkForUpdates(false).catch(() => {});
+    }
+  }, [initialized, settings.autoCheckUpdates, checkForUpdates]);
 
   // Global Tauri event subscriptions (PubMed download, Batch monitor, Close guard)
   React.useEffect(() => {
@@ -94,6 +94,14 @@ export function App() {
     register(
       api.onPubMedDownloadProgress((payload) => {
         setDownloadProgress(payload);
+        if (
+          payload.status === "completed" ||
+          payload.status === "cancelled" ||
+          payload.status === "failed"
+        ) {
+          void refreshActiveProject().catch(() => {});
+          void loadDashboardSummary().catch(() => {});
+        }
       }),
     );
 
@@ -108,7 +116,8 @@ export function App() {
         applyBatchSnapshot(payload);
         if (payload.status !== "running") {
           void refreshActiveProject().catch(() => {});
-          // P2-4: Auto-refresh open detail drawer when single rerun or batch settles
+          void loadDashboardSummary().catch(() => {});
+          // Auto-refresh open detail modal when single rerun or batch settles
           const st = useProjectStore.getState();
           if (st.activeProjectId === payload.projectId && st.selectedPaperId) {
             void st.selectPaper(st.selectedPaperId).catch(() => {});
@@ -140,6 +149,7 @@ export function App() {
     applyBatchSnapshot,
     appendBatchLog,
     refreshActiveProject,
+    loadDashboardSummary,
   ]);
 
   const handlePauseAndExit = async () => {
@@ -179,8 +189,8 @@ export function App() {
     <TooltipProvider delayDuration={300}>
       <ToastProvider>
         <AppShell>
-          {activeSection === "workspace" && <WorkspacePage />}
-          {activeSection === "search" && <SearchImportPage />}
+          {activeSection === "dashboard" && <DashboardPage />}
+          {activeSection === "project" && <ProjectWorkspacePage />}
           {activeSection === "templates" && <TemplatesPage />}
           {activeSection === "settings" && <SettingsPage />}
         </AppShell>

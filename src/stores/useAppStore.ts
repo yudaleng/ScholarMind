@@ -7,6 +7,7 @@ import { extractErrorMessage } from "@/lib/utils";
 import type {
   AppRuntimeInfo,
   AppSettings,
+  DashboardSummaryDto,
   DatabaseCounts,
   MetricDefinition,
   ProviderDto,
@@ -20,16 +21,14 @@ import type {
   VaultProtectionMode,
 } from "@/types/ipc";
 
-export type NavSection = "workspace" | "search" | "templates" | "settings";
+export type NavSection = "dashboard" | "project" | "templates" | "settings";
 export type SettingsTab =
-  | "providers"
-  | "slots"
+  | "models"
   | "datasources"
-  | "batch"
+  | "preferences"
   | "backup"
   | "security"
-  | "appearance"
-  | "about";
+  | "appearance_updates";
 
 interface AppStoreState {
   loading: boolean;
@@ -44,6 +43,8 @@ interface AppStoreState {
   metricCatalog: MetricDefinition[];
   counts: DatabaseCounts;
   runtimeInfo: AppRuntimeInfo | null;
+  dashboardSummary: DashboardSummaryDto | null;
+  dashboardLoading: boolean;
   updateResult: UpdateCheckResult | null;
   checkingUpdate: boolean;
   updateDialogOpen: boolean;
@@ -65,6 +66,7 @@ interface AppStoreState {
   refreshTemplates: () => Promise<TemplateDto[]>;
   loadMetricCatalog: () => Promise<MetricDefinition[]>;
   loadRuntimeInfo: () => Promise<AppRuntimeInfo>;
+  loadDashboardSummary: () => Promise<DashboardSummaryDto>;
   checkForUpdates: (force?: boolean) => Promise<UpdateCheckResult>;
   saveProvider: (input: SaveProviderInput) => Promise<ProviderDto>;
   deleteProvider: (providerId: string) => Promise<void>;
@@ -114,12 +116,14 @@ export const useAppStore = create<AppStoreState>((set) => ({
   metricCatalog: [],
   counts: { papers: 0, projects: 0, templates: 0, providers: 0 },
   runtimeInfo: null,
+  dashboardSummary: null,
+  dashboardLoading: false,
   updateResult: null,
   checkingUpdate: false,
   updateDialogOpen: false,
 
-  activeSection: "workspace",
-  activeSettingsTab: "providers",
+  activeSection: "dashboard",
+  activeSettingsTab: "models",
   sidebarCollapsed: false,
   onboardingOpen: false,
 
@@ -146,7 +150,9 @@ export const useAppStore = create<AppStoreState>((set) => ({
         providers: state.providers,
         templates: state.templates,
         counts: state.counts,
-        onboardingOpen: !state.settings.onboardingCompleted,
+        // M10: Only auto-open OnboardingWizard on clean start when no providers are configured yet
+        onboardingOpen:
+          !state.settings.onboardingCompleted && state.providers.length === 0,
       });
     } catch (err) {
       set({
@@ -198,6 +204,18 @@ export const useAppStore = create<AppStoreState>((set) => ({
     const info = await api.getAppRuntimeInfo();
     set({ runtimeInfo: info });
     return info;
+  },
+
+  loadDashboardSummary: async () => {
+    set({ dashboardLoading: true });
+    try {
+      const summary = await api.getDashboardSummary();
+      set({ dashboardSummary: summary, dashboardLoading: false });
+      return summary;
+    } catch (err) {
+      set({ dashboardLoading: false });
+      throw err;
+    }
   },
 
   checkForUpdates: async (force = false) => {

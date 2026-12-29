@@ -141,4 +141,24 @@ describe("OnboardingWizard step progression (P0-2 regression)", () => {
       expect(useAppStore.getState().settings.onboardingCompleted).toBe(true);
     });
   });
+
+  it("persists onboardingCompleted=true when dismissed via Escape key (M10)", async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <OnboardingWizard />
+      </ToastProvider>,
+    );
+
+    expect(
+      screen.getByText("欢迎使用 ScholarMind 桌面工作台"),
+    ).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+
+    await waitFor(() => {
+      expect(useAppStore.getState().onboardingOpen).toBe(false);
+      expect(useAppStore.getState().settings.onboardingCompleted).toBe(true);
+    });
+  });
 });

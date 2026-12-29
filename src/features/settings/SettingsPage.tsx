@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 
+import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AboutUpdatesTab } from "@/features/settings/AboutUpdatesTab";
 import { AppearanceTab } from "@/features/settings/AppearanceTab";
@@ -31,34 +32,31 @@ export function SettingsPage() {
         onValueChange={(val) => openSettingsTab(val as SettingsTab)}
       >
         <TabsList className="flex-wrap">
-          <TabsTrigger value="providers">
-            {t("settings.tabs.providers")}
-          </TabsTrigger>
-          <TabsTrigger value="slots">{t("settings.tabs.slots")}</TabsTrigger>
+          <TabsTrigger value="models">{t("settings.tabs.models")}</TabsTrigger>
           <TabsTrigger value="datasources">
             {t("settings.tabs.datasources")}
           </TabsTrigger>
-          <TabsTrigger value="batch">{t("settings.tabs.batch")}</TabsTrigger>
+          <TabsTrigger value="preferences">
+            {t("settings.tabs.preferences")}
+          </TabsTrigger>
           <TabsTrigger value="backup">{t("settings.tabs.backup")}</TabsTrigger>
           <TabsTrigger value="security">
             {t("settings.tabs.security")}
           </TabsTrigger>
-          <TabsTrigger value="appearance">
-            {t("settings.tabs.appearance")}
+          <TabsTrigger value="appearance_updates">
+            {t("settings.tabs.appearance_updates")}
           </TabsTrigger>
-          <TabsTrigger value="about">{t("settings.tabs.about")}</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="providers">
-          <ProvidersTab />
-        </TabsContent>
-        <TabsContent value="slots">
+        <TabsContent value="models" className="space-y-6">
           <ModelSlotsTab />
+          <Separator />
+          <ProvidersTab />
         </TabsContent>
         <TabsContent value="datasources">
           <DataSourcesTab />
         </TabsContent>
-        <TabsContent value="batch">
+        <TabsContent value="preferences">
           <BatchDefaultsTab />
         </TabsContent>
         <TabsContent value="backup">
@@ -67,10 +65,9 @@ export function SettingsPage() {
         <TabsContent value="security">
           <SecurityDiagnosticsTab />
         </TabsContent>
-        <TabsContent value="appearance">
+        <TabsContent value="appearance_updates" className="space-y-6">
           <AppearanceTab />
-        </TabsContent>
-        <TabsContent value="about">
+          <Separator />
           <AboutUpdatesTab />
         </TabsContent>
       </Tabs>

@@ -154,13 +154,18 @@ export function ProvidersTab() {
                     <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
                       {provider.name}
                     </span>
-                    {!provider.requiresApiKey ? (
-                      <Badge variant="secondary">免 Key</Badge>
-                    ) : provider.hasApiKey ? (
-                      <Badge variant="success">已存 Key</Badge>
-                    ) : (
-                      <Badge variant="warning">未填 Key</Badge>
-                    )}
+                    <div className="flex shrink-0 items-center gap-1">
+                      {!provider.isEnabled && (
+                        <Badge variant="warning">已停用</Badge>
+                      )}
+                      {!provider.requiresApiKey ? (
+                        <Badge variant="secondary">免 Key</Badge>
+                      ) : provider.hasApiKey ? (
+                        <Badge variant="success">已存 Key</Badge>
+                      ) : (
+                        <Badge variant="warning">未填 Key</Badge>
+                      )}
+                    </div>
                   </div>
                   <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                     <span className="font-mono-code truncate">{provider.preset}</span>
@@ -341,13 +346,17 @@ function ProviderEditor({
     });
   };
 
+  // M13: Include isEnabled & supportsModelsApi in unsaved changes detection
+  const hasUnsavedChanges =
+    apiKeyInput.trim().length > 0 ||
+    baseUrl.trim() !== provider.baseUrl ||
+    name.trim() !== provider.name ||
+    isEnabled !== provider.isEnabled ||
+    supportsModelsApi !== provider.supportsModelsApi;
+
   const handleFetchModels = async () => {
-    // Save unsaved URL or key first so backend uses latest values
-    if (
-      apiKeyInput.trim().length > 0 ||
-      baseUrl.trim() !== provider.baseUrl ||
-      name.trim() !== provider.name
-    ) {
+    // Save unsaved URL, key, enabled state or models API flag first so backend uses latest values
+    if (hasUnsavedChanges) {
       const ok = await persistProvider({
         apiKey: apiKeyInput.trim().length > 0 ? apiKeyInput.trim() : undefined,
       });
@@ -410,12 +419,8 @@ function ProviderEditor({
   };
 
   const handlePingModel = async (modelId: string) => {
-    // Save unsaved API key, Base URL, or name first so Ping tests the latest form values
-    if (
-      apiKeyInput.trim().length > 0 ||
-      baseUrl.trim() !== provider.baseUrl ||
-      name.trim() !== provider.name
-    ) {
+    // Save unsaved form fields (including isEnabled) first so Ping tests the latest state
+    if (hasUnsavedChanges) {
       const ok = await persistProvider({
         apiKey: apiKeyInput.trim().length > 0 ? apiKeyInput.trim() : undefined,
       });
