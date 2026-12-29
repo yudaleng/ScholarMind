@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::db::{now_ms, Database};
 use crate::error::{AppError, AppResult};
@@ -200,6 +201,11 @@ impl ReqwestEasyScholarClient {
     }
 }
 
+pub fn format_sanitized_reqwest_error(prefix: &str, err: reqwest::Error, secret_key: &str) -> String {
+    let cleaned = err.without_url().to_string();
+    format!("{prefix}：{}", safe_snippet(&cleaned, secret_key))
+}
+
 #[async_trait]
 impl EasyScholarClient for ReqwestEasyScholarClient {
     async fn fetch_publication_rank(
@@ -218,7 +224,13 @@ impl EasyScholarClient for ReqwestEasyScholarClient {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|err| AppError::Network(format!("EasyScholar 请求失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Network(format_sanitized_reqwest_error(
+                    "EasyScholar 请求失败",
+                    err,
+                    secret_key,
+                ))
+            })?;
 
         let status = resp.status();
         let body = resp
@@ -603,6 +615,7 @@ pub fn count_uncached_project_journals(conn: &Connection, project_id: &str) -> A
 
 /// Fetches and caches journal metrics for all unique journals in a project.
 /// Gracefully skips or falls back to stale cache on missing key / upstream error.
+/// Responds immediately to `cancel` between items, during throttling, and during in-flight HTTP calls.
 pub async fn refresh_project_journal_metrics(
     db: &Database,
     client: &dyn EasyScholarClient,
@@ -610,6 +623,7 @@ pub async fn refresh_project_journal_metrics(
     project_id: &str,
     api_key: Option<&str>,
     force_refresh: bool,
+    cancel: Option<&CancellationToken>,
 ) -> AppResult<JournalMetricsRefreshResult> {
     let pid = project_id.to_string();
     let unique_journals = db
@@ -647,6 +661,9 @@ pub async fn refresh_project_journal_metrics(
     let mut failed_or_missing = 0usize;
 
     for (norm, raw) in unique_journals {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
         let norm_check = norm.clone();
         let cached = db
             .run(move |conn| load_cached_journal_metrics(conn, &norm_check))
@@ -659,8 +676,25 @@ pub async fn refresh_project_journal_metrics(
             }
         }
 
-        limiter.wait_turn().await;
-        match client.fetch_publication_rank(&raw, secret_key).await {
+        if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => break,
+                _ = limiter.wait_turn() => {}
+            }
+        } else {
+            limiter.wait_turn().await;
+        }
+
+        let fetch_res = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => break,
+                res = client.fetch_publication_rank(&raw, secret_key) => res,
+            }
+        } else {
+            client.fetch_publication_rank(&raw, secret_key).await
+        };
+
+        match fetch_res {
             Ok(root) => match parse_easyscholar_response(&raw, &root) {
                 Ok(parsed) => {
                     db.run(move |conn| save_cached_journal_metrics(conn, &parsed))
@@ -909,7 +943,7 @@ mod tests {
         let limiter = EasyScholarRateLimiter::with_interval_ms(0);
 
         // 1st run: 2 papers share 1 unique journal -> exactly 1 API call
-        let r1 = refresh_project_journal_metrics(&db, &mock, &limiter, &proj.id, Some("es-key"), false)
+        let r1 = refresh_project_journal_metrics(&db, &mock, &limiter, &proj.id, Some("es-key"), false, None)
             .await
             .unwrap();
         assert_eq!(r1.total_unique_journals, 1);
@@ -917,7 +951,7 @@ mod tests {
         assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
 
         // 2nd run within 1 year -> 100% cache hit, 0 API calls
-        let r2 = refresh_project_journal_metrics(&db, &mock, &limiter, &proj.id, Some("es-key"), false)
+        let r2 = refresh_project_journal_metrics(&db, &mock, &limiter, &proj.id, Some("es-key"), false, None)
             .await
             .unwrap();
         assert_eq!(r2.cache_hits, 1);
@@ -943,6 +977,7 @@ mod tests {
             &proj.id,
             Some("es-key"),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -958,5 +993,41 @@ mod tests {
         for dto in metrics_map.values() {
             assert_eq!(dto.metrics.get("xdu").map(String::as_str), Some("A类"));
         }
+
+        // Cancelled token skips Stage 1 immediately without calling client
+        let cancel_tok = CancellationToken::new();
+        cancel_tok.cancel();
+        let spy_mock = MockEasyScholarClient {
+            calls: AtomicUsize::new(0),
+            payload: Some(json!({"code": 200, "data": {"officialRank": {"all": {"sciif": "99"}}}})),
+        };
+        let r4 = refresh_project_journal_metrics(
+            &db,
+            &spy_mock,
+            &limiter,
+            &proj.id,
+            Some("es-key"),
+            true,
+            Some(&cancel_tok),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4.fetched_from_api, 0);
+        assert_eq!(spy_mock.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn easyscholar_network_error_never_leaks_secret_key() {
+        let client = reqwest::Client::new();
+        let secret = "ES_SUPER_SECRET_KEY_998877";
+        let err = client
+            .get("http://127.0.0.1:1/open/getPublicationRank")
+            .query(&[("secretKey", secret), ("publicationName", "Nature")])
+            .send()
+            .await
+            .unwrap_err();
+        let sanitized = format_sanitized_reqwest_error("EasyScholar 请求失败", err, secret);
+        assert!(!sanitized.contains(secret));
+        assert!(!sanitized.contains("secretKey="));
     }
 }

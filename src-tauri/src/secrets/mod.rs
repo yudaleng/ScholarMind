@@ -43,11 +43,9 @@ impl SecretManager {
         let vault = EncryptedVault::open(&app_data_dir)?;
         let (os_keychain_available, probe_error) = match preferred {
             SecretBackendPreference::EncryptedVault => {
-                // Still probe OS keychain availability so Settings can display whether switching is possible.
-                match probe_os_keychain() {
-                    Ok(()) => (true, None),
-                    Err(reason) => (false, Some(reason)),
-                }
+                // P1-7: Skip OS keychain probe when user explicitly chose local encrypted vault
+                // so unsigned macOS builds never pop keychain authorization dialogs on launch.
+                (false, None)
             }
             _ => match probe_os_keychain() {
                 Ok(()) => (true, None),
@@ -114,9 +112,12 @@ impl SecretManager {
         preferred: SecretBackendPreference,
     ) -> AppResult<SecretBackendStatus> {
         self.run_blocking(move |state| {
-            let (os_ok, probe_err) = match probe_os_keychain() {
-                Ok(()) => (true, None),
-                Err(reason) => (false, Some(reason)),
+            let (os_ok, probe_err) = match preferred {
+                SecretBackendPreference::EncryptedVault => (state.os_keychain_available, None),
+                _ => match probe_os_keychain() {
+                    Ok(()) => (true, None),
+                    Err(reason) => (false, Some(reason)),
+                },
             };
             state.preferred = preferred;
             state.os_keychain_available = os_ok;
@@ -261,11 +262,16 @@ impl SecretManager {
 }
 
 fn build_status(state: &SecretState) -> SecretBackendStatus {
+    let fallback_reason = state
+        .vault
+        .load_error()
+        .map(str::to_string)
+        .or_else(|| state.fallback_reason.clone());
     SecretBackendStatus {
         active_backend: state.active,
         preferred_backend: state.preferred,
         os_keychain_available: state.os_keychain_available,
-        fallback_reason: state.fallback_reason.clone(),
+        fallback_reason,
         vault_mode: state.vault.mode(),
         vault_locked: state.vault.is_locked(),
         vault_file_exists: state.vault.file_exists(),
@@ -373,5 +379,40 @@ mod tests {
         manager.set_secret(key.clone(), "".into()).await.unwrap();
         assert!(!manager.has_secret(key.clone()).await.unwrap());
         assert_eq!(manager.get_secret(key).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn corrupted_vault_does_not_crash_initialize_and_recovers_on_reset() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("secrets.vault.enc"), b"{corrupted json").unwrap();
+
+        let manager = SecretManager::initialize(
+            dir.path().to_path_buf(),
+            SecretBackendPreference::EncryptedVault,
+        )
+        .expect("corrupted vault must never crash startup");
+
+        let status = manager.status().await.unwrap();
+        assert!(status.vault_locked);
+        assert!(status
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("重置保险箱"));
+
+        let recovered = manager.reset_vault().await.unwrap();
+        assert!(!recovered.vault_locked);
+        manager
+            .set_secret(provider_secret_name("p1"), "sk-after-reset".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .get_secret(provider_secret_name("p1"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sk-after-reset")
+        );
     }
 }

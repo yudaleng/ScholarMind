@@ -67,12 +67,15 @@ pub async fn clone_project_config(
 
 #[tauri::command]
 pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
-    // Cancel any active download on this project first
+    // Cancel any active PubMed download AND any active batch analysis on this project first
     if let Ok(mut tokens) = state.download_tokens.lock() {
         if let Some(tok) = tokens.remove(&project_id) {
             tok.cancel();
         }
     }
+    let _ = state
+        .batch_runtime
+        .pause_project(&project_id, "project_deleted");
     state
         .db
         .run(move |conn| projects::delete_project(conn, &project_id))

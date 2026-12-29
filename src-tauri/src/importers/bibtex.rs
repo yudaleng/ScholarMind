@@ -55,14 +55,15 @@ pub fn parse_bibtex_text(text: &str) -> (Vec<PaperCandidate>, Vec<String>) {
             }
             i += 1;
         }
-        let body_end = i.saturating_sub(1);
-        let raw_entry: String = chars[entry_start..i].iter().collect();
+        let closed = depth == 0;
+        let body_end = if closed { i.saturating_sub(1) } else { i };
+        let raw_entry: String = chars.get(entry_start..i).unwrap_or(&[]).iter().collect();
 
         if matches!(entry_type_lower.as_str(), "comment" | "preamble" | "string") {
             continue;
         }
 
-        let body = &chars[body_start..body_end];
+        let body = chars.get(body_start..body_end).unwrap_or(&[]);
         if let Some(cand) = parse_bibtex_entry(&entry_type_lower, body, &raw_entry) {
             records.push(cand);
         }
@@ -156,12 +157,13 @@ fn parse_bibtex_entry(
                     }
                     i += 1;
                 }
-                let end = i.saturating_sub(1);
-                body[start..end].iter().collect::<String>()
+                let end = if depth == 0 { i.saturating_sub(1) } else { i };
+                body.get(start..end).unwrap_or(&[]).iter().collect::<String>()
             } else if body[i] == '"' {
                 i += 1;
                 let start = i;
                 let mut depth = 0usize;
+                let mut closed = false;
                 while i < n {
                     if body[i] == '\\' && i + 1 < n {
                         i += 2;
@@ -172,19 +174,25 @@ fn parse_bibtex_entry(
                     } else if body[i] == '}' && depth > 0 {
                         depth -= 1;
                     } else if body[i] == '"' && depth == 0 {
+                        closed = true;
                         i += 1;
                         break;
                     }
                     i += 1;
                 }
-                let end = i.saturating_sub(1);
-                body[start..end].iter().collect::<String>()
+                let end = if closed { i.saturating_sub(1) } else { i };
+                body.get(start..end).unwrap_or(&[]).iter().collect::<String>()
             } else {
                 let start = i;
                 while i < n && body[i] != ',' && body[i] != '#' {
                     i += 1;
                 }
-                body[start..i].iter().collect::<String>().trim().to_string()
+                body.get(start..i)
+                    .unwrap_or(&[])
+                    .iter()
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
             };
             value_parts.push(part);
 
@@ -200,7 +208,8 @@ fn parse_bibtex_entry(
         }
 
         if !field_name.is_empty() {
-            let cleaned = clean_latex(&value_parts.join(""));
+            let preserve_dashes = matches!(field_name.as_str(), "doi" | "pmid" | "url");
+            let cleaned = clean_latex_with_options(&value_parts.join(""), preserve_dashes);
             if !cleaned.is_empty() {
                 fields.insert(field_name, cleaned);
             }
@@ -297,18 +306,24 @@ fn split_bibtex_authors(raw: &str) -> Vec<String> {
 }
 
 pub fn clean_latex(raw: &str) -> String {
+    clean_latex_with_options(raw, false)
+}
+
+pub fn clean_latex_with_options(raw: &str, preserve_dashes: bool) -> String {
     let mut s = raw
         .replace("\\&", "&")
         .replace("\\%", "%")
         .replace("\\_", "_")
         .replace("\\#", "#")
-        .replace("---", "—")
-        .replace("--", "–")
         .replace("\\'e", "é")
         .replace("\\\"o", "ö")
         .replace("\\\"u", "ü")
         .replace("\\\"a", "ä")
         .replace("\\~n", "ñ");
+
+    if !preserve_dashes {
+        s = s.replace("---", "—").replace("--", "–");
+    }
 
     // Strip protective braces
     s = s.replace(['{', '}'], "");
@@ -353,5 +368,34 @@ mod tests {
             Some("We demonstrate durable editing across 400–500 primary hepatocytes.")
         );
         assert_eq!(r.keywords, vec!["CRISPR", "Prime editing", "Gene therapy"]);
+    }
+
+    #[test]
+    fn truncated_or_malformed_bibtex_never_panics_and_doi_keeps_double_dashes() {
+        for bad in [
+            "@article{",
+            "@article{k, title = {",
+            "@article{k, title = \"",
+            "@article{k, title = {Unclosed",
+            "@article{k, title = \"Unclosed",
+        ] {
+            let (_recs, _warns) = parse_bibtex_text(bad);
+        }
+
+        let bib_with_dashes = r#"
+@article{dash2025,
+  title = {Range 10--20 Study},
+  doi = {10.1000/abc--def---ghi},
+  url = {https://example.org/a--b}
+}
+"#;
+        let (recs, _) = parse_bibtex_text(bib_with_dashes);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].doi.as_deref(), Some("10.1000/abc--def---ghi"));
+        assert_eq!(
+            recs[0].extra_fields.get("url").and_then(Value::as_str),
+            Some("https://example.org/a--b")
+        );
+        assert_eq!(recs[0].title, "Range 10–20 Study");
     }
 }

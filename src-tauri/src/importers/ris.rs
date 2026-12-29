@@ -91,7 +91,21 @@ fn ris_map_to_candidate(
 
     let title = first_of(&["TI", "T1", "CT"]).unwrap_or_default();
     let doi = normalize_doi(first_of(&["DO", "DI"]).as_deref());
-    let pmid = normalize_pmid(first_of(&["PM", "AN"]).as_deref());
+    // P0-4: Only treat `PM` unconditionally as PMID. For `AN`, only accept explicit `PMID:` prefix
+    // or a pure 6..=9 digit ASCII PubMed ID; store Scopus EID / WoS UT / other accession numbers safely in extra_fields.
+    let raw_an = first_of(&["AN"]);
+    let mut non_pmid_accession: Option<String> = None;
+    let pmid = normalize_pmid(first_of(&["PM"]).as_deref()).or_else(|| {
+        let an = raw_an.as_deref()?.trim();
+        if an.len() >= 5 && an[..5].eq_ignore_ascii_case("pmid:") {
+            normalize_pmid(Some(an))
+        } else if (6..=9).contains(&an.len()) && an.chars().all(|c| c.is_ascii_digit()) {
+            Some(an.to_string())
+        } else {
+            non_pmid_accession = Some(an.to_string());
+            None
+        }
+    });
     if title.is_empty() && doi.is_none() && pmid.is_none() {
         return None;
     }
@@ -128,6 +142,9 @@ fn ris_map_to_candidate(
     }
 
     let mut extra_fields = Map::new();
+    if let Some(acc) = non_pmid_accession {
+        extra_fields.insert("accessionNumber".into(), Value::String(acc));
+    }
     for (tag, key) in [
         ("TY", "publicationType"),
         ("SN", "issn"),
@@ -206,5 +223,59 @@ ER  -
             r.extra_fields.get("issn").and_then(Value::as_str),
             Some("1067-5027")
         );
+    }
+
+    #[test]
+    fn scopus_ris_accession_numbers_never_collide_as_pmid() {
+        let scopus_ris = "\
+TY  - JOUR
+TI  - First Independent Oncology Paper
+AU  - Chen, Li
+JF  - Cancer Research
+PY  - 2024
+AN  - 2-s2.0-85123456789
+ER  -
+
+TY  - JOUR
+TI  - Second Completely Different Neurology Paper
+AU  - Park, Min
+JF  - Brain
+PY  - 2025
+AN  - 2-s2.0-85987654321
+ER  -
+";
+        let (records, _) = parse_ris_text(scopus_ris);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].pmid, None);
+        assert_eq!(records[1].pmid, None);
+        assert_eq!(
+            records[0].extra_fields.get("accessionNumber").and_then(Value::as_str),
+            Some("2-s2.0-85123456789")
+        );
+        assert_eq!(
+            records[1].extra_fields.get("accessionNumber").and_then(Value::as_str),
+            Some("2-s2.0-85987654321")
+        );
+
+        // Ingest through full 3-tier dedup engine and confirm BOTH remain separate papers!
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::db::migrations::run_migrations(&mut conn).unwrap();
+        crate::db::seeds::seed_builtin_templates(&mut conn).unwrap();
+        let proj = crate::projects::create_project(
+            &mut conn,
+            crate::models::CreateProjectInput {
+                name: "Scopus RIS Test".into(),
+                description: "".into(),
+                source_mode: Some("local_import".into()),
+                template_id: None,
+                download_limit: Some(20),
+                selected_metrics: vec![],
+            },
+        )
+        .unwrap();
+        let stats = crate::dedup::ingest_papers_batch(&mut conn, &proj.id, records).unwrap();
+        assert_eq!(stats.inserted_new, 2);
+        assert_eq!(stats.deduplicated_merged, 0);
     }
 }

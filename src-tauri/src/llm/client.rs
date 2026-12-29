@@ -383,7 +383,11 @@ pub async fn test_easyscholar_key(
             if err.is_timeout() {
                 AppError::Network("EasyScholar 校验请求超时（20s）".into())
             } else {
-                AppError::Network(format!("无法连接 EasyScholar 服务：{err}"))
+                let cleaned = err.without_url().to_string();
+                AppError::Network(format!(
+                    "无法连接 EasyScholar 服务：{}",
+                    safe_snippet(&cleaned, key)
+                ))
             }
         })?;
 

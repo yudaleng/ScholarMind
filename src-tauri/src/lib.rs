@@ -123,7 +123,12 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app_handle = window.app_handle();
                 if let Some(state) = app_handle.try_state::<AppState>() {
-                    if state.batch_runtime.has_active_runs() {
+                    let has_active_downloads = state
+                        .download_tokens
+                        .lock()
+                        .map(|g| !g.is_empty())
+                        .unwrap_or(false);
+                    if state.batch_runtime.has_active_runs() || has_active_downloads {
                         api.prevent_close();
                         let _ = app_handle.emit(APP_CLOSE_WHILE_RUNNING_EVENT, true);
                     }
@@ -190,6 +195,7 @@ pub fn run() {
             commands::m4::list_review_papers,
             commands::m4::export_project_papers,
             commands::m4::open_local_file,
+            commands::m4::reveal_local_file,
             commands::m4::export_full_backup,
             commands::m4::export_project_bundle,
             commands::m4::inspect_backup_archive,

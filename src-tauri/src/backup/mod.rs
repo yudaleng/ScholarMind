@@ -16,6 +16,20 @@ use crate::models::{
 use crate::projects;
 
 const BACKUP_FORMAT_VERSION: u32 = 1;
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const MAX_TOTAL_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+const ALLOWED_BACKUP_FILES: &[&str] = &[
+    "papers.jsonl",
+    "templates.jsonl",
+    "projects.jsonl",
+    "project_papers.jsonl",
+    "analysis_results.jsonl",
+    "journal_metrics_cache.jsonl",
+    "providers_public.jsonl",
+    "app_settings_public.jsonl",
+];
 
 const PUBLIC_SETTING_KEYS: &[&str] = &[
     "query_generation_slot",
@@ -368,6 +382,23 @@ fn export_archive(
     })
 }
 
+fn read_bounded_zip_entry<R: Read>(
+    entry: &mut R,
+    file_name: &str,
+    max_bytes: u64,
+) -> AppResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut limited = entry.take(max_bytes + 1);
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(AppError::Validation(format!(
+            "备份文件「{file_name}」解压体积超过安全上限（{} MiB），已拒绝加载",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(buf)
+}
+
 fn read_and_verify_archive(
     archive_path: &Path,
 ) -> AppResult<(BackupManifest, HashMap<String, Vec<u8>>)> {
@@ -385,8 +416,7 @@ fn read_and_verify_archive(
         let mut mf = archive
             .by_name("manifest.json")
             .map_err(|_| AppError::Validation("备份包缺少 manifest.json".into()))?;
-        let mut buf = Vec::new();
-        mf.read_to_end(&mut buf)?;
+        let buf = read_bounded_zip_entry(&mut mf, "manifest.json", MAX_MANIFEST_BYTES)?;
         serde_json::from_slice(&buf)
             .map_err(|e| AppError::Validation(format!("manifest.json 格式无效：{e}")))?
     };
@@ -398,13 +428,28 @@ fn read_and_verify_archive(
         )));
     }
 
+    let mut total_bytes: u64 = 0;
     let mut contents = HashMap::new();
     for (file_name, expected_sha) in &manifest.checksums {
+        // P1-5: Reject path traversal or unknown files outside the strict backup allowlist
+        if file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name.contains("..")
+            || !ALLOWED_BACKUP_FILES.contains(&file_name.as_str())
+        {
+            return Err(AppError::Validation(format!(
+                "备份包包含非法或不受支持的文件条目：{file_name}"
+            )));
+        }
+
         let mut entry = archive.by_name(file_name).map_err(|_| {
             AppError::Validation(format!("备份包缺少声明的数据文件：{file_name}"))
         })?;
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
+        let remaining = MAX_TOTAL_ARCHIVE_BYTES.saturating_sub(total_bytes);
+        let cap = MAX_ENTRY_BYTES.min(remaining);
+        let buf = read_bounded_zip_entry(&mut entry, file_name, cap)?;
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+
         let actual_sha = sha256_hex(&buf);
         if &actual_sha != expected_sha {
             return Err(AppError::Validation(format!(
@@ -484,27 +529,28 @@ pub fn import_backup_archive(
 
     let tx = conn.transaction()?;
 
-    // 1. Templates (map incoming id -> target id by id or (slug, version))
+    // 1. Templates (map incoming id -> target id by id or (slug, version); always resurrect soft-deleted rows)
     let mut tpl_id_map: HashMap<String, String> = HashMap::new();
     let mut imported_templates = 0usize;
     for t in templates_rows {
-        let existing_by_slug: Option<(String, i64)> = tx
+        let existing_by_slug: Option<(String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT id, updated_at FROM templates WHERE slug = ?1 AND version = ?2",
+                "SELECT id, updated_at, deleted_at FROM templates WHERE slug = ?1 AND version = ?2",
                 params![t.slug, t.version],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
 
-        if let Some((existing_id, existing_upd)) = existing_by_slug {
+        if let Some((existing_id, existing_upd, existing_deleted_at)) = existing_by_slug {
             tpl_id_map.insert(t.id.clone(), existing_id.clone());
-            if t.is_builtin == 0 && t.updated_at > existing_upd {
+            // P1-5: Unconditionally resurrect soft-deleted template rows even if deleted_at > backup.updated_at
+            if existing_deleted_at.is_some() || (t.is_builtin == 0 && t.updated_at > existing_upd) {
                 tx.execute(
                     r#"
                     UPDATE templates
                     SET name = ?2, description = ?3, output_language = ?4,
                         fields_json = ?5, custom_instructions = ?6,
-                        updated_at = ?7, deleted_at = NULL
+                        updated_at = MAX(updated_at, ?7), deleted_at = NULL
                     WHERE id = ?1
                     "#,
                     params![
@@ -517,6 +563,9 @@ pub fn import_backup_archive(
                         t.updated_at,
                     ],
                 )?;
+                if existing_deleted_at.is_some() {
+                    imported_templates += 1;
+                }
             }
         } else {
             tx.execute(
@@ -561,11 +610,12 @@ pub fn import_backup_archive(
     let mut merged_papers = 0usize;
 
     for p in papers_rows {
-        let mut target_existing: Option<(String, i64)> = tx
+        // P1-5: Query by PK without `deleted_at IS NULL` so soft-deleted papers are resurrected instead of hitting PK UNIQUE conflict
+        let mut target_existing: Option<(String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT id, updated_at FROM papers WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT id, updated_at, deleted_at FROM papers WHERE id = ?1",
                 params![p.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
 
@@ -573,9 +623,9 @@ pub fn import_backup_archive(
             if let Some(ref pmid) = p.canonical_pmid {
                 target_existing = tx
                     .query_row(
-                        "SELECT id, updated_at FROM papers WHERE canonical_pmid = ?1 AND deleted_at IS NULL",
+                        "SELECT id, updated_at, deleted_at FROM papers WHERE canonical_pmid = ?1 AND deleted_at IS NULL",
                         params![pmid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
             }
@@ -584,9 +634,9 @@ pub fn import_backup_archive(
             if let Some(ref doi) = p.canonical_doi {
                 target_existing = tx
                     .query_row(
-                        "SELECT id, updated_at FROM papers WHERE canonical_doi = ?1 AND deleted_at IS NULL",
+                        "SELECT id, updated_at, deleted_at FROM papers WHERE canonical_doi = ?1 AND deleted_at IS NULL",
                         params![doi],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
             }
@@ -594,17 +644,21 @@ pub fn import_backup_archive(
         if target_existing.is_none() && !p.title_norm.is_empty() {
             target_existing = tx
                 .query_row(
-                    "SELECT id, updated_at FROM papers WHERE title_norm = ?1 AND deleted_at IS NULL LIMIT 1",
+                    "SELECT id, updated_at, deleted_at FROM papers WHERE title_norm = ?1 AND deleted_at IS NULL LIMIT 1",
                     params![p.title_norm],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
         }
 
-        if let Some((existing_id, existing_upd)) = target_existing {
+        if let Some((existing_id, existing_upd, existing_deleted_at)) = target_existing {
             paper_id_map.insert(p.id.clone(), existing_id.clone());
-            merged_papers += 1;
-            if p.updated_at > existing_upd {
+            if existing_deleted_at.is_some() {
+                imported_papers += 1;
+            } else {
+                merged_papers += 1;
+            }
+            if existing_deleted_at.is_some() || p.updated_at > existing_upd {
                 tx.execute(
                     r#"
                     UPDATE papers
@@ -615,7 +669,8 @@ pub fn import_backup_archive(
                         publication_year = COALESCE(publication_year, ?6),
                         keywords_json = CASE WHEN keywords_json = '[]' THEN ?7 ELSE keywords_json END,
                         abstract_text = CASE WHEN abstract_text IS NULL OR LENGTH(?8) > LENGTH(abstract_text) THEN ?8 ELSE abstract_text END,
-                        updated_at = ?9
+                        updated_at = MAX(updated_at, ?9),
+                        deleted_at = NULL
                     WHERE id = ?1
                     "#,
                     params![
@@ -642,6 +697,10 @@ pub fn import_backup_archive(
                     created_at, updated_at, deleted_at
                 )
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, NULL)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = CASE WHEN LENGTH(excluded.title) > LENGTH(papers.title) THEN excluded.title ELSE papers.title END,
+                    updated_at = MAX(papers.updated_at, excluded.updated_at),
+                    deleted_at = NULL
                 "#,
                 params![
                     p.id,
@@ -777,6 +836,12 @@ pub fn import_backup_archive(
         let mapped_proj_id = a
             .project_id
             .filter(|pid| valid_project_ids.contains(pid));
+        // P1-5: Sanitize any in-flight 'running' status to 'unknown_billed' on import
+        let safe_status = if a.status == "running" {
+            "unknown_billed".to_string()
+        } else {
+            a.status
+        };
 
         tx.execute(
             r#"
@@ -804,7 +869,7 @@ pub fn import_backup_archive(
                 a.template_version,
                 a.provider_id,
                 a.model_id,
-                a.status,
+                safe_status,
                 a.attempts,
                 a.raw_response,
                 a.structured_json,
@@ -1487,5 +1552,64 @@ mod tests {
         }
         assert!(inspect_backup_archive(&tampered_zip).is_err());
         assert!(import_backup_archive(&mut clean_conn, &tampered_zip).is_err());
+
+        // P1-5: Soft-deleted paper + soft-deleted custom template must resurrect cleanly on backup restore
+        let custom_tpl = crate::templates::save_template(
+            &mut src_conn,
+            crate::models::SaveTemplateInput {
+                id: None,
+                slug: Some("lab-custom-tpl".into()),
+                name: "课题组自定义模板".into(),
+                description: "测试复活".into(),
+                output_language: "zh-CN".into(),
+                fields: vec![crate::models::TemplateField {
+                    key: "finding".into(),
+                    label: "发现".into(),
+                    description: "核心发现".into(),
+                    data_type: "text".into(),
+                    required: true,
+                }],
+                custom_instructions: None,
+            },
+        )
+        .unwrap();
+        let full_zip2 = dir.path().join("full2.scholarmind.zip");
+        export_full_backup(&src_conn, &full_zip2).unwrap();
+
+        // Soft-delete both the custom template and the paper in src_conn, then re-import backup!
+        crate::templates::delete_template(&mut src_conn, &custom_tpl.id).unwrap();
+        src_conn
+            .execute(
+                "UPDATE papers SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![paper_id, now_ms() + 10_000],
+            )
+            .unwrap();
+        let res_revive = import_backup_archive(&mut src_conn, &full_zip2).unwrap();
+        assert!(res_revive.imported_papers >= 1);
+        assert!(crate::templates::get_template(&src_conn, &custom_tpl.id).is_ok());
+
+        // P1-5: Illegal filename in manifest checksums must be rejected
+        let bad_name_zip = dir.path().join("bad-name.scholarmind.zip");
+        {
+            let mut z = ZipWriter::new(File::create(&bad_name_zip).unwrap());
+            let opts = SimpleFileOptions::default();
+            let bad_manifest = json!({
+                "formatVersion": 1,
+                "appVersion": "1.0.0",
+                "exportedAt": "2026-01-01T00:00:00Z",
+                "bundleType": "full_library",
+                "containsSecrets": false,
+                "projectName": null,
+                "counts": {
+                    "papers": 0, "projects": 0, "projectPapers": 0, "templates": 0,
+                    "analysisResults": 0, "journalMetricsCache": 0, "providers": 0, "appSettings": 0
+                },
+                "checksums": { "../escape.jsonl": "0000" }
+            });
+            z.start_file("manifest.json", opts).unwrap();
+            z.write_all(bad_manifest.to_string().as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+        assert!(inspect_backup_archive(&bad_name_zip).is_err());
     }
 }

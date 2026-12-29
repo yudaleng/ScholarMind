@@ -316,25 +316,47 @@ fn parse_readable_block(raw_lines: &[String]) -> Option<PaperCandidate> {
         .position(|l| normalize_section_name(l) == "abstract");
     let title_search_end = abstract_idx.unwrap_or(lines.len());
 
-    let mut title = String::new();
-    let mut title_idx: Option<usize> = None;
+    // P2-2: Join wrapped multi-line title paragraphs and allow short titles without arbitrary >15 char threshold
+    let mut title_parts: Vec<String> = Vec::new();
+    let mut title_end_idx: Option<usize> = None;
     for (i, line) in lines.iter().enumerate().take(title_search_end) {
-        if line.is_empty() || (i == 0 && readable_record_start_re().is_match(line)) {
+        if i == 0 && readable_record_start_re().is_match(line) {
+            continue;
+        }
+        if line.is_empty() {
+            if !title_parts.is_empty() {
+                break;
+            }
             continue;
         }
         let sec = normalize_section_name(line);
         if sec == "author information" || sec == "authors" {
+            if !title_parts.is_empty() {
+                break;
+            }
             continue;
         }
-        if line.chars().count() > 15 && !line.contains("PMID:") {
-            title = line.clone();
-            title_idx = Some(i);
-            break;
+        if line.contains("PMID:") {
+            if !title_parts.is_empty() {
+                break;
+            }
+            continue;
+        }
+        title_parts.push(line.clone());
+        title_end_idx = Some(i);
+        // If the line ends with sentence-final punctuation and the next non-empty line looks like authors (contains commas & initials), stop joining
+        if line.ends_with(['.', '?', '!']) {
+            if let Some(next_line) = lines.get(i + 1) {
+                if next_line.is_empty() || next_line.contains(',') {
+                    break;
+                }
+            }
         }
     }
+    let title = title_parts.join(" ");
 
     let mut authors = Vec::new();
-    if let Some(t_idx) = title_idx {
+    if let Some(t_idx) = title_end_idx {
         for next in lines.iter().skip(t_idx + 1).take(3) {
             if next.is_empty() {
                 continue;

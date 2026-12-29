@@ -156,7 +156,13 @@ pub fn parse_wos_file(path: &Path) -> AppResult<(Vec<PaperCandidate>, Vec<String
                 "journal" => journal_full = Some(val),
                 "journalAbbr" => journal_abbr = Some(val),
                 "publicationYear" => publication_year = extract_year(&val),
-                "doi" => doi = normalize_doi(Some(&val)).or(Some(val)),
+                "doi" => {
+                    if let Some(norm) = normalize_doi(Some(&val)) {
+                        doi = Some(norm);
+                    } else {
+                        extra_fields.insert("rawDoi".into(), Value::String(val));
+                    }
+                }
                 "abstractText" => abstract_text = Some(val),
                 "keywords" => {
                     for kw in split_semicolon_list(&val) {

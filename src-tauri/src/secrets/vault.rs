@@ -47,6 +47,8 @@ pub struct EncryptedVault {
     passphrase: Option<Zeroizing<String>>,
     /// In-memory cache of decrypted entries (only when unlocked).
     entries: Option<BTreeMap<String, String>>,
+    /// Non-fatal startup open/decrypt error (allows UI to open and let user reset vault).
+    load_error: Option<String>,
 }
 
 impl EncryptedVault {
@@ -62,21 +64,55 @@ impl EncryptedVault {
                 mode: VaultProtectionMode::MachineDerived,
                 passphrase: None,
                 entries: Some(BTreeMap::new()),
+                load_error: None,
             });
         }
 
-        let envelope = read_envelope(&path)?;
-        match envelope.mode {
-            VaultProtectionMode::MachineDerived => {
-                let material = machine_key_material(&app_data_dir);
-                let payload = decrypt_envelope(&envelope, material.as_bytes())?;
-                Ok(Self {
+        let envelope = match read_envelope(&path) {
+            Ok(env) => env,
+            Err(err) => {
+                log::warn!("EncryptedVault envelope corrupted on startup: {}", err);
+                return Ok(Self {
                     path,
                     app_data_dir,
                     mode: VaultProtectionMode::MachineDerived,
                     passphrase: None,
-                    entries: Some(payload.secrets),
-                })
+                    entries: None,
+                    load_error: Some(format!(
+                        "加密本地保险箱文件已损坏，请前往「设置 → 安全与诊断」点击重置保险箱：{err}"
+                    )),
+                });
+            }
+        };
+        match envelope.mode {
+            VaultProtectionMode::MachineDerived => {
+                let material = machine_key_material(&app_data_dir);
+                match decrypt_envelope(&envelope, material.as_bytes()) {
+                    Ok(payload) => Ok(Self {
+                        path,
+                        app_data_dir,
+                        mode: VaultProtectionMode::MachineDerived,
+                        passphrase: None,
+                        entries: Some(payload.secrets),
+                        load_error: None,
+                    }),
+                    Err(err) => {
+                        log::warn!(
+                            "EncryptedVault machine-derived decrypt failed on startup: {}",
+                            err
+                        );
+                        Ok(Self {
+                            path,
+                            app_data_dir,
+                            mode: VaultProtectionMode::MachineDerived,
+                            passphrase: None,
+                            entries: None,
+                            load_error: Some(format!(
+                                "加密本地保险箱解密失败（可能因设备指纹变更或文件被篡改），请前往「设置 → 安全与诊断」点击重置保险箱：{err}"
+                            )),
+                        })
+                    }
+                }
             }
             VaultProtectionMode::MasterPassphrase => Ok(Self {
                 path,
@@ -84,8 +120,13 @@ impl EncryptedVault {
                 mode: VaultProtectionMode::MasterPassphrase,
                 passphrase: None,
                 entries: None,
+                load_error: None,
             }),
         }
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
     pub fn mode(&self) -> VaultProtectionMode {
@@ -190,6 +231,7 @@ impl EncryptedVault {
         self.mode = VaultProtectionMode::MachineDerived;
         self.passphrase = None;
         self.entries = Some(BTreeMap::new());
+        self.load_error = None;
         Ok(())
     }
 
@@ -332,7 +374,7 @@ fn decrypt_envelope(envelope: &VaultEnvelope, secret_material: &[u8]) -> AppResu
 
 fn machine_key_material(app_data_dir: &Path) -> Zeroizing<String> {
     let mut hasher = Sha256::new();
-    hasher.update(b"com.scholarmind.desktop::machine-vault-v1::");
+    hasher.update(b"com.scholarmind.desktop::machine-vault-v2::");
     hasher.update(app_data_dir.to_string_lossy().as_bytes());
     hasher.update(b"::");
 
@@ -342,10 +384,6 @@ fn machine_key_material(app_data_dir: &Path) -> Zeroizing<String> {
     hasher.update(b"::");
     if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("USERNAME")) {
         hasher.update(user.as_bytes());
-    }
-    if let Ok(host) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
-        hasher.update(b"::");
-        hasher.update(host.as_bytes());
     }
 
     let digest = hasher.finalize();
@@ -389,6 +427,29 @@ fn read_machine_id() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
+        if let Ok(output) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                "/v",
+                "MachineGuid",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    if line.contains("MachineGuid") {
+                        if let Some(val) = line.split_whitespace().last() {
+                            let trimmed = val.trim();
+                            if !trimmed.is_empty() {
+                                return Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(profile) = std::env::var("USERPROFILE") {
             if !profile.trim().is_empty() {
                 return Some(profile);
@@ -511,8 +572,21 @@ mod tests {
         envelope.ciphertext = BASE64.encode(ct);
         fs::write(&vault_file, serde_json::to_vec(&envelope).unwrap()).unwrap();
 
-        let reopened = EncryptedVault::open(dir.path());
-        assert!(reopened.is_err());
+        let mut reopened = EncryptedVault::open(dir.path()).unwrap();
+        // Tampered vault must NOT crash startup; instead it enters locked recovery state with load_error
+        assert!(reopened.is_locked());
+        assert!(reopened.load_error().is_some());
+        assert!(reopened.get("easyscholar:secret_key").is_err());
+
+        // Resetting recovers cleanly
+        reopened.reset().unwrap();
+        assert!(!reopened.is_locked());
+        assert!(reopened.load_error().is_none());
+        reopened.set("easyscholar:secret_key", "es-recovered").unwrap();
+        assert_eq!(
+            reopened.get("easyscholar:secret_key").unwrap().as_deref(),
+            Some("es-recovered")
+        );
     }
 
     #[test]

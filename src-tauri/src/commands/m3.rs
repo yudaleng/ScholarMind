@@ -5,9 +5,9 @@ use tauri::{AppHandle, State};
 
 use crate::batch::clients::ReqwestLlmChatClient;
 use crate::batch::{
-    build_db_snapshot, execute_batch_pipeline, get_paper_analysis_detail as fetch_analysis_detail,
-    prepare_batch_analysis as compute_batch_prep, BatchRunConfig, BatchTargetMode,
-    TauriBatchEventSink,
+    build_db_snapshot, execute_batch_pipeline_registered,
+    get_paper_analysis_detail as fetch_analysis_detail, prepare_batch_analysis as compute_batch_prep,
+    BatchEventSink, BatchRunConfig, BatchTargetMode, TauriBatchEventSink,
 };
 use crate::db::repo;
 use crate::easyscholar::{
@@ -126,6 +126,7 @@ pub async fn refresh_project_journal_metrics(
         &project_id,
         es_key.as_deref(),
         force_refresh.unwrap_or(false),
+        None,
     )
     .await
 }
@@ -214,27 +215,81 @@ async fn resolve_batch_run_config(
     })
 }
 
-fn spawn_batch_task(app: AppHandle, state: AppState, config: BatchRunConfig) {
-    let llm_client = Arc::new(ReqwestLlmChatClient::new(state.http_client.clone()));
-    let es_client = Arc::new(ReqwestEasyScholarClient::new(state.http_client.clone()));
+async fn launch_batch_task_checked(
+    app: AppHandle,
+    state: &AppState,
+    config: BatchRunConfig,
+) -> AppResult<BatchProgressSnapshot> {
+    let project_id = config.project_id.clone();
+
+    // P1-2: Synchronously validate project + bound template exist BEFORE spawning or registering
+    let pid_check = project_id.clone();
+    state
+        .db
+        .run(move |conn| {
+            let proj = crate::projects::get_project_summary(conn, &pid_check)?;
+            let tid = proj
+                .template_id
+                .as_deref()
+                .ok_or_else(|| AppError::Validation("该项目尚未绑定分析模板".into()))?;
+            let _ = templates::get_template(conn, tid)?;
+            Ok(())
+        })
+        .await?;
+
+    // Synchronously acquire per-project run lock so duplicate launches fail cleanly via IPC
+    let (token, pause_reason_slot) = state.batch_runtime.register_run(&project_id)?;
+
+    let app_state = state.clone();
+    let llm_client = Arc::new(ReqwestLlmChatClient::new(app_state.http_client.clone()));
+    let es_client = Arc::new(ReqwestEasyScholarClient::new(app_state.http_client.clone()));
     let sink = Arc::new(TauriBatchEventSink::new(app));
 
     tokio::spawn(async move {
         let pid = config.project_id.clone();
-        if let Err(err) = execute_batch_pipeline(
-            state.db,
-            state.batch_runtime,
+        let db_err = app_state.db.clone();
+        let rt_err = app_state.batch_runtime.clone();
+        let sink_err = Arc::clone(&sink);
+        if let Err(err) = execute_batch_pipeline_registered(
+            app_state.db,
+            app_state.batch_runtime,
             llm_client,
             es_client,
-            state.easyscholar_limiter,
+            app_state.easyscholar_limiter,
             sink,
             config,
+            token,
+            pause_reason_slot,
         )
         .await
         {
             log::error!("Batch pipeline failed for project {}: {}", pid, err);
+            let pid_db = pid.clone();
+            let _ = db_err
+                .run(move |conn| {
+                    let _ = conn.execute(
+                        "UPDATE projects SET status = 'failed', pause_reason = 'pipeline_error', updated_at = ?2 WHERE id = ?1 AND status = 'running'",
+                        rusqlite::params![pid_db, crate::db::now_ms()],
+                    );
+                    Ok(())
+                })
+                .await;
+            let entry = rt_err.push_log(&pid, "error", "analysis", format!("批量任务异常终止：{err}"));
+            sink_err.emit_log(&pid, &entry);
+            if let Ok(mut snap) = build_db_snapshot(&db_err, &rt_err, &pid).await {
+                snap.status = "failed".into();
+                snap.pause_reason = Some("pipeline_error".into());
+                snap.active_stage = "idle".into();
+                snap.logs = rt_err.get_logs(&pid);
+                rt_err.update_snapshot(snap.clone());
+                sink_err.emit_state(&snap);
+            }
         }
     });
+
+    let mut snap = build_db_snapshot(&state.db, &state.batch_runtime, &project_id).await?;
+    snap.status = "running".into();
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -276,15 +331,8 @@ pub async fn start_batch_analysis(
 ) -> AppResult<BatchProgressSnapshot> {
     let opts = options.unwrap_or_default();
     let config =
-        resolve_batch_run_config(&state, project_id.clone(), BatchTargetMode::PendingOnly, opts)
-            .await?;
-
-    let app_state = state.inner().clone();
-    spawn_batch_task(app, app_state, config);
-
-    let mut snap = build_db_snapshot(&state.db, &state.batch_runtime, &project_id).await?;
-    snap.status = "running".into();
-    Ok(snap)
+        resolve_batch_run_config(&state, project_id, BatchTargetMode::PendingOnly, opts).await?;
+    launch_batch_task_checked(app, state.inner(), config).await
 }
 
 #[tauri::command]
@@ -316,7 +364,7 @@ pub async fn rerun_single_paper(
 ) -> AppResult<BatchProgressSnapshot> {
     let config = resolve_batch_run_config(
         &state,
-        project_id.clone(),
+        project_id,
         BatchTargetMode::ForceSinglePaper(paper_id),
         BatchAnalysisOptions {
             concurrency: Some(1),
@@ -325,13 +373,7 @@ pub async fn rerun_single_paper(
         },
     )
     .await?;
-
-    let app_state = state.inner().clone();
-    spawn_batch_task(app, app_state, config);
-
-    let mut snap = build_db_snapshot(&state.db, &state.batch_runtime, &project_id).await?;
-    snap.status = "running".into();
-    Ok(snap)
+    launch_batch_task_checked(app, state.inner(), config).await
 }
 
 #[tauri::command]
@@ -343,7 +385,7 @@ pub async fn retry_failed_papers(
 ) -> AppResult<BatchProgressSnapshot> {
     let config = resolve_batch_run_config(
         &state,
-        project_id.clone(),
+        project_id,
         BatchTargetMode::RetryFailed {
             include_unknown_billed: include_unknown_billed.unwrap_or(false),
         },
@@ -353,13 +395,7 @@ pub async fn retry_failed_papers(
         },
     )
     .await?;
-
-    let app_state = state.inner().clone();
-    spawn_batch_task(app, app_state, config);
-
-    let mut snap = build_db_snapshot(&state.db, &state.batch_runtime, &project_id).await?;
-    snap.status = "running".into();
-    Ok(snap)
+    launch_batch_task_checked(app, state.inner(), config).await
 }
 
 #[tauri::command]
@@ -384,8 +420,19 @@ pub async fn get_paper_analysis_detail(
 
 #[tauri::command]
 pub async fn pause_all_and_exit(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    let cancelled_dl_ids: Vec<String> = if let Ok(mut tokens) = state.download_tokens.lock() {
+        let mut ids = Vec::with_capacity(tokens.len());
+        for (pid, tok) in tokens.drain() {
+            tok.cancel();
+            ids.push(pid);
+        }
+        ids
+    } else {
+        vec![]
+    };
+
     let paused_ids = state.batch_runtime.pause_all_active("user_closed_window");
-    if !paused_ids.is_empty() {
+    if !paused_ids.is_empty() || !cancelled_dl_ids.is_empty() {
         let _ = state
             .db
             .run(move |conn| {
@@ -396,11 +443,16 @@ pub async fn pause_all_and_exit(app: AppHandle, state: State<'_, AppState>) -> A
                         rusqlite::params![pid, now],
                     );
                 }
+                for pid in cancelled_dl_ids {
+                    let _ = conn.execute(
+                        "UPDATE projects SET status = 'paused', pause_reason = 'user_closed_window', updated_at = ?2 WHERE id = ?1 AND status = 'downloading'",
+                        rusqlite::params![pid, now],
+                    );
+                }
                 Ok(())
             })
             .await;
     }
-    // Give in-flight tasks a short moment to flush DB state before exiting cleanly
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     app.exit(0);
     Ok(())

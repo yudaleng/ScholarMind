@@ -443,6 +443,7 @@ pub struct DataQualityAudit {
 pub struct ProjectDetailDto {
     pub project: ProjectSummaryDto,
     pub quality: DataQualityAudit,
+    pub bound_template: Option<TemplateDto>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -753,6 +754,7 @@ pub struct BatchProgressSnapshot {
     pub total_prompt_tokens: i64,
     pub total_completion_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub cost_currency: Option<String>,
     pub top_failure_reasons: Vec<FailureReasonCount>,
     pub logs: Vec<BatchLogEntry>,
 }

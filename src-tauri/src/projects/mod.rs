@@ -576,7 +576,15 @@ pub fn compute_data_quality_audit(
 pub fn get_project_detail(conn: &Connection, project_id: &str) -> AppResult<ProjectDetailDto> {
     let project = get_project_summary(conn, project_id)?;
     let quality = compute_data_quality_audit(conn, project_id)?;
-    Ok(ProjectDetailDto { project, quality })
+    let bound_template = project
+        .template_id
+        .as_deref()
+        .and_then(|tid| crate::templates::get_template(conn, tid).ok());
+    Ok(ProjectDetailDto {
+        project,
+        quality,
+        bound_template,
+    })
 }
 
 pub fn list_project_papers(
@@ -1011,5 +1019,77 @@ mod tests {
             after.pause_reason.as_deref(),
             Some("app_restarted_during_download")
         );
+    }
+
+    #[test]
+    fn project_detail_returns_frozen_v1_bound_template_after_v2_upgrade() {
+        let mut conn = setup_conn();
+        let v1 = crate::templates::save_template(
+            &mut conn,
+            crate::models::SaveTemplateInput {
+                id: None,
+                slug: Some("custom-freeze-check".into()),
+                name: "自定义冻结模板".into(),
+                description: "".into(),
+                output_language: "zh-CN".into(),
+                fields: vec![crate::models::TemplateField {
+                    key: "f1".into(),
+                    label: "字段1".into(),
+                    description: "".into(),
+                    data_type: "text".into(),
+                    required: true,
+                }],
+                custom_instructions: None,
+            },
+        )
+        .unwrap();
+        let proj_v1 = create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "绑定v1的项目".into(),
+                description: "".into(),
+                source_mode: Some("local_import".into()),
+                template_id: Some(v1.id.clone()),
+                download_limit: Some(20),
+                selected_metrics: vec![],
+            },
+        )
+        .unwrap();
+        let v2 = crate::templates::save_template(
+            &mut conn,
+            crate::models::SaveTemplateInput {
+                id: Some(v1.id.clone()),
+                slug: Some(v1.slug.clone()),
+                name: "自定义冻结模板 v2".into(),
+                description: "".into(),
+                output_language: "zh-CN".into(),
+                fields: vec![
+                    crate::models::TemplateField {
+                        key: "f1".into(),
+                        label: "字段1".into(),
+                        description: "".into(),
+                        data_type: "text".into(),
+                        required: true,
+                    },
+                    crate::models::TemplateField {
+                        key: "f2".into(),
+                        label: "字段2".into(),
+                        description: "".into(),
+                        data_type: "text".into(),
+                        required: false,
+                    },
+                ],
+                custom_instructions: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(v2.version, 2);
+        let detail = get_project_detail(&conn, &proj_v1.id).unwrap();
+        let bound = detail
+            .bound_template
+            .expect("bound_template must be returned for frozen v1");
+        assert_eq!(bound.id, v1.id);
+        assert_eq!(bound.version, 1);
+        assert_eq!(bound.fields.len(), 1);
     }
 }

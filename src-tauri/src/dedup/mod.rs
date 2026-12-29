@@ -39,19 +39,20 @@ pub fn normalize_pmid(raw: Option<&str>) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    let stripped = text
-        .trim_start_matches("PMID:")
-        .trim_start_matches("pmid:")
-        .trim();
-    let digits: String = stripped
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
+    let stripped = if text.len() >= 5 && text[..5].eq_ignore_ascii_case("pmid:") {
+        text[5..].trim()
+    } else {
+        text
+    };
+    // P0-4: Strict PMID validation — reject multi-segment non-PMID identifiers such as
+    // Scopus EID (`2-s2.0-85123456789`), WoS UT (`WOS:00123...`), or PII (`S01406736...`).
+    if stripped.is_empty()
+        || stripped.len() > 12
+        || !stripped.chars().all(|c| c.is_ascii_digit())
+    {
         None
     } else {
-        Some(digits)
+        Some(stripped.to_string())
     }
 }
 

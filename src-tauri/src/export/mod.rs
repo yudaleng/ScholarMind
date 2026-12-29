@@ -406,14 +406,19 @@ fn write_xlsx(
                 }
 
                 if matches!(col, ExportColumn::Title) {
-                    if let Some(doi) = item.doi.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                    {
-                        let url_str = format!("https://doi.org/{doi}");
-                        let url = Url::new(url_str).set_text(first_chunk);
-                        sheet
-                            .write_url_with_format(excel_row, c_u16, &url, &link_fmt)
-                            .map_err(|e| AppError::Io(format!("写入 DOI 超链接失败：{e}")))?;
-                        continue;
+                    if let Some(norm_doi) = crate::dedup::normalize_doi(item.doi.as_deref()) {
+                        let url_str = format!("https://doi.org/{norm_doi}");
+                        if url_str.len() <= 255
+                            && !url_str.chars().any(char::is_whitespace)
+                        {
+                            let url = Url::new(url_str).set_text(first_chunk);
+                            if sheet
+                                .write_url_with_format(excel_row, c_u16, &url, &link_fmt)
+                                .is_ok()
+                            {
+                                continue;
+                            }
+                        }
                     }
                 }
 
@@ -471,10 +476,16 @@ fn write_xlsx(
 }
 
 fn escape_csv_cell(raw: &str) -> String {
-    if raw.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", raw.replace('"', "\"\""))
+    // P2-1: Neutralize spreadsheet formula injection on untrusted metadata/AI cells
+    let neutralized = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{raw}")
     } else {
         raw.to_string()
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
     }
 }
 
@@ -500,52 +511,55 @@ fn write_csv_bom(
     Ok(())
 }
 
+fn sanitize_ris_line(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ").trim().to_string()
+}
+
 fn write_ris(path: &Path, rows: &[HydratedProjectPaper]) -> AppResult<()> {
     let mut writer = BufWriter::new(File::create(path)?);
     for item in rows {
         writeln!(writer, "TY  - JOUR")?;
-        if !item.title.trim().is_empty() {
-            writeln!(writer, "TI  - {}", item.title.replace(['\r', '\n'], " "))?;
+        let clean_title = sanitize_ris_line(&item.title);
+        if !clean_title.is_empty() {
+            writeln!(writer, "TI  - {clean_title}")?;
         }
         for author in &item.authors {
-            let trimmed = author.trim();
+            let trimmed = sanitize_ris_line(author);
             if !trimmed.is_empty() {
                 writeln!(writer, "AU  - {trimmed}")?;
             }
         }
-        if let Some(jf) = item.journal_full.as_deref().filter(|s| !s.trim().is_empty()) {
-            writeln!(writer, "JF  - {}", jf.trim())?;
+        if let Some(jf) = item.journal_full.as_deref().map(sanitize_ris_line).filter(|s| !s.is_empty()) {
+            writeln!(writer, "JF  - {jf}")?;
         }
-        if let Some(ja) = item.journal_abbr.as_deref().filter(|s| !s.trim().is_empty()) {
-            writeln!(writer, "JO  - {}", ja.trim())?;
+        if let Some(ja) = item.journal_abbr.as_deref().map(sanitize_ris_line).filter(|s| !s.is_empty()) {
+            writeln!(writer, "JO  - {ja}")?;
         }
         if let Some(y) = item.publication_year {
             writeln!(writer, "PY  - {y}")?;
         }
-        if let Some(doi) = item.doi.as_deref().filter(|s| !s.trim().is_empty()) {
-            writeln!(writer, "DO  - {}", doi.trim())?;
-        }
-        if let Some(pmid) = item.pmid.as_deref().filter(|s| !s.trim().is_empty()) {
-            writeln!(writer, "AN  - {}", pmid.trim())?;
-        }
-        if let Some(abs) = item
-            .abstract_text
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
+        if let Some(doi) = crate::dedup::normalize_doi(item.doi.as_deref())
+            .or_else(|| item.doi.as_deref().map(sanitize_ris_line).filter(|s| !s.is_empty()))
         {
-            writeln!(writer, "AB  - {}", abs.replace(['\r', '\n'], " "))?;
+            writeln!(writer, "DO  - {doi}")?;
+        }
+        if let Some(pmid) = item.pmid.as_deref().map(sanitize_ris_line).filter(|s| !s.is_empty()) {
+            writeln!(writer, "AN  - {pmid}")?;
+        }
+        if let Some(abs) = item.abstract_text.as_deref().map(sanitize_ris_line).filter(|s| !s.is_empty()) {
+            writeln!(writer, "AB  - {abs}")?;
         }
         for kw in &item.keywords {
-            let trimmed = kw.trim();
+            let trimmed = sanitize_ris_line(kw);
             if !trimmed.is_empty() {
                 writeln!(writer, "KW  - {trimmed}")?;
             }
         }
-        let note = match item.screening_note.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(n) => format!("初筛:{} | {}", screening_status_cn(&item.screening_status), n),
+        let note = match item.screening_note.as_deref().map(sanitize_ris_line).filter(|s| !s.is_empty()) {
+            Some(n) => format!("初筛:{} | {n}", screening_status_cn(&item.screening_status)),
             None => format!("初筛:{}", screening_status_cn(&item.screening_status)),
         };
-        writeln!(writer, "N1  - {}", note.replace(['\r', '\n'], " "))?;
+        writeln!(writer, "N1  - {note}")?;
         writeln!(writer, "ER  - ")?;
         writeln!(writer)?;
     }
@@ -554,15 +568,23 @@ fn write_ris(path: &Path, rows: &[HydratedProjectPaper]) -> AppResult<()> {
 }
 
 fn escape_bibtex_value(raw: &str) -> String {
-    raw.replace('\\', "\\textbackslash{}")
-        .replace('&', "\\&")
-        .replace('%', "\\%")
-        .replace('$', "\\$")
-        .replace('#', "\\#")
-        .replace('_', "\\_")
-        .replace('{', "\\{")
-        .replace('}', "\\}")
-        .replace(['\r', '\n'], " ")
+    // P2-1: Single-pass char-by-char escape so `\` -> `\textbackslash{}` never has its braces double-escaped
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '&' => out.push_str("\\&"),
+            '%' => out.push_str("\\%"),
+            '$' => out.push_str("\\$"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\r' | '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn generate_bibtex_key(item: &HydratedProjectPaper, used: &mut HashSet<String>) -> String {
@@ -645,8 +667,11 @@ fn write_bibtex(path: &Path, rows: &[HydratedProjectPaper]) -> AppResult<()> {
         if let Some(y) = item.publication_year {
             fields.push(("year", y.to_string()));
         }
-        if let Some(doi) = item.doi.as_deref().filter(|s| !s.trim().is_empty()) {
-            fields.push(("doi", escape_bibtex_value(doi)));
+        if let Some(doi) = crate::dedup::normalize_doi(item.doi.as_deref())
+            .or_else(|| item.doi.as_deref().map(sanitize_ris_line).filter(|s| !s.is_empty()))
+        {
+            // P2-1: Do NOT LaTeX-escape DOI (underscores in DOIs must stay raw for Zotero/BibTeX)
+            fields.push(("doi", doi));
         }
         if let Some(pmid) = item.pmid.as_deref().filter(|s| !s.trim().is_empty()) {
             fields.push(("pmid", pmid.trim().to_string()));
@@ -924,5 +949,18 @@ mod tests {
         assert!(bib_text.contains("\\&"));
         assert!(bib_text.contains("\\_"));
         assert!(bib_text.contains("\\%"));
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_injection_and_bibtex_escapes_backslash_without_escaping_doi() {
+        assert_eq!(escape_csv_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(escape_csv_cell("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+        assert_eq!(escape_csv_cell("@evil"), "'@evil");
+        assert_eq!(escape_csv_cell("normal text"), "normal text");
+
+        assert_eq!(
+            escape_bibtex_value(r"a\b & c_d {e}"),
+            r"a\textbackslash{}b \& c\_d \{e\}"
+        );
     }
 }

@@ -248,15 +248,22 @@ pub fn recover_interrupted_batch_runs(conn: &mut Connection) -> AppResult<(usize
     Ok((recovered_projects, recovered_analyses))
 }
 
-/// Cross-platform sleep/lid-close watchdog: compares wall-clock delta against monotonic
-/// clock delta every 5 seconds. A jump > 15s indicates system sleep/hibernation, which
-/// safely pauses all active batch runs with `pause_reason = 'system_sleep'`.
+/// Cross-platform sleep/lid-close watchdog: compares wall-clock delta and monotonic
+/// clock delta every 5 seconds. A jump > 20s on either clock (handles Windows QPC
+/// advancing during sleep as well as macOS/Linux monotonic clock pausing) or
+/// wall - mono > 15s indicates system sleep/hibernation, safely pausing all active runs.
+pub fn is_sleep_jump(wall_delta_secs: f64, mono_delta_secs: f64) -> bool {
+    wall_delta_secs > 20.0
+        || mono_delta_secs > 20.0
+        || (wall_delta_secs - mono_delta_secs) > 15.0
+}
+
 pub fn spawn_sleep_watchdog(
     runtime: BatchRuntimeRegistry,
     db: Database,
     sink: Arc<dyn BatchEventSink>,
 ) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let mut last_mono = Instant::now();
         let mut last_wall = SystemTime::now();
 
@@ -274,7 +281,7 @@ pub fn spawn_sleep_watchdog(
             last_mono = now_mono;
             last_wall = now_wall;
 
-            if wall_delta - mono_delta > 15.0 && runtime.has_active_runs() {
+            if is_sleep_jump(wall_delta, mono_delta) && runtime.has_active_runs() {
                 let paused_ids = runtime.pause_all_active("system_sleep");
                 for pid in paused_ids {
                     let entry = runtime.push_log(
@@ -648,6 +655,36 @@ pub async fn execute_batch_pipeline(
     let project_id = config.project_id.clone();
     let (token, pause_reason_slot) = runtime.register_run(&project_id)?;
 
+    execute_batch_pipeline_registered(
+        db,
+        runtime,
+        llm_client,
+        easyscholar_client,
+        easyscholar_limiter,
+        sink,
+        config,
+        token,
+        pause_reason_slot,
+    )
+    .await
+}
+
+/// Runs the batch pipeline using a pre-registered `(token, pause_reason_slot)` so IPC callers can
+/// enforce mutual exclusion and validate prerequisites synchronously before spawning.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_batch_pipeline_registered(
+    db: Database,
+    runtime: BatchRuntimeRegistry,
+    llm_client: Arc<dyn LlmChatClient>,
+    easyscholar_client: Arc<dyn EasyScholarClient>,
+    easyscholar_limiter: EasyScholarRateLimiter,
+    sink: Arc<dyn BatchEventSink>,
+    config: BatchRunConfig,
+    token: CancellationToken,
+    pause_reason_slot: Arc<Mutex<Option<String>>>,
+) -> AppResult<BatchProgressSnapshot> {
+    let project_id = config.project_id.clone();
+
     let res = execute_batch_pipeline_inner(
         &db,
         &runtime,
@@ -746,6 +783,7 @@ async fn execute_batch_pipeline_inner(
                 &project_id,
                 es_key_opt,
                 false,
+                Some(&token),
             )
             .await
             {
@@ -1268,9 +1306,32 @@ async fn execute_batch_pipeline_inner(
                             );
                             sink_c.emit_log(&pid_c, &entry);
 
-                            tokio::select! {
-                                _ = token_c.cancelled() => break,
-                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                            let cancelled_during_backoff = tokio::select! {
+                                _ = token_c.cancelled() => true,
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
+                            };
+                            if cancelled_during_backoff {
+                                // P1-2: Never leave an orphan 'running' row in analysis_results when paused during backoff
+                                let aid = analysis_id.clone();
+                                let pp_id = paper.project_paper_id.clone();
+                                let att = attempts;
+                                let _ = db_c
+                                    .run(move |conn| {
+                                        let now = now_ms();
+                                        let tx = conn.transaction()?;
+                                        tx.execute(
+                                            "UPDATE analysis_results SET status = 'failed', attempts = ?2, error_code = 'PAUSED_DURING_BACKOFF', error_message = '退避重试等待期间任务已暂停，可一键继续重跑', next_retry_at = NULL, updated_at = ?3 WHERE id = ?1",
+                                            params![aid, att, now],
+                                        )?;
+                                        tx.execute(
+                                            "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+                                            params![pp_id, aid, now],
+                                        )?;
+                                        tx.commit()?;
+                                        Ok(())
+                                    })
+                                    .await;
+                                break;
                             }
                             continue;
                         }
@@ -1714,6 +1775,12 @@ pub fn query_project_batch_snapshot(
     top_failure_reasons.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.reason.cmp(&b.reason)));
     top_failure_reasons.truncate(5);
 
+    let settings = repo::load_app_settings(conn, false, false).unwrap_or_default();
+    let cost_currency = settings.batch_analysis_slot.as_ref().and_then(|slot| {
+        let provider = repo::get_provider(conn, &slot.provider_id).ok().flatten();
+        resolve_model_pricing(provider.as_ref(), Some(&slot.model_id)).map(|p| p.currency)
+    });
+
     Ok(BatchProgressSnapshot {
         project_id: project_id.to_string(),
         status,
@@ -1732,6 +1799,7 @@ pub fn query_project_batch_snapshot(
         total_prompt_tokens: prompt_tokens,
         total_completion_tokens: completion_tokens,
         estimated_cost_usd: cost_usd,
+        cost_currency,
         top_failure_reasons,
         logs: vec![],
     })

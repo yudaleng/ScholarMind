@@ -197,6 +197,22 @@ pub fn parse_release_feed(payload: &Value) -> AppResult<Option<ParsedRelease>> {
     parse_single_release_object(payload)
 }
 
+/// Validates that a release/download URL from an external feed uses an allowed safe scheme:
+/// strictly `https://`, or `http://127.0.0.1` / `http://localhost` for local testing.
+pub fn sanitize_release_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let host = parsed.host_str().unwrap_or("");
+    match parsed.scheme() {
+        "https" if !host.is_empty() => Some(parsed.to_string()),
+        "http" if host == "127.0.0.1" || host == "localhost" => Some(parsed.to_string()),
+        _ => None,
+    }
+}
+
 fn parse_single_release_object(obj: &Value) -> AppResult<Option<ParsedRelease>> {
     let Some(map) = obj.as_object() else {
         return Err(AppError::Validation("更新源响应不是有效的 JSON 对象".into()));
@@ -262,9 +278,7 @@ fn parse_single_release_object(obj: &Value) -> AppResult<Option<ParsedRelease>> 
         .or_else(|| map.get("release_page_url"))
         .or_else(|| map.get("url"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+        .and_then(sanitize_release_url);
 
     let mut assets = Vec::new();
 
@@ -279,13 +293,14 @@ fn parse_single_release_object(obj: &Value) -> AppResult<Option<ParsedRelease>> 
                 .get("browser_download_url")
                 .or_else(|| item.get("url"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if !name.is_empty() && !dl.is_empty() {
-                assets.push(ReleaseAsset {
-                    name: name.to_string(),
-                    download_url: dl.to_string(),
-                });
+                .and_then(sanitize_release_url);
+            if !name.is_empty() {
+                if let Some(safe_url) = dl {
+                    assets.push(ReleaseAsset {
+                        name: name.to_string(),
+                        download_url: safe_url,
+                    });
+                }
             }
         }
     }
@@ -293,23 +308,23 @@ fn parse_single_release_object(obj: &Value) -> AppResult<Option<ParsedRelease>> 
     // Also support Tauri-style `platforms: { "darwin-aarch64": { "url": "..." }, ... }`
     if let Some(platforms) = map.get("platforms").and_then(Value::as_object) {
         for (plat_key, val) in platforms {
-            let dl = val
+            let Some(safe_url) = val
                 .get("url")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if !dl.is_empty() {
-                let file_name = dl
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(|f| format!("{plat_key}-{f}"))
-                    .unwrap_or_else(|| plat_key.clone());
-                assets.push(ReleaseAsset {
-                    name: file_name,
-                    download_url: dl.to_string(),
-                });
-            }
+                .and_then(sanitize_release_url)
+            else {
+                continue;
+            };
+            let file_name = safe_url
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|f| format!("{plat_key}-{f}"))
+                .unwrap_or_else(|| plat_key.clone());
+            assets.push(ReleaseAsset {
+                name: file_name,
+                download_url: safe_url,
+            });
         }
     }
 
@@ -825,5 +840,27 @@ mod tests {
         .await;
         assert_eq!(err_res.status, "error");
         assert!(err_res.message.contains("DNS lookup failed"));
+    }
+
+    #[test]
+    fn rejects_insecure_http_javascript_and_file_release_urls() {
+        assert!(sanitize_release_url("https://github.com/org/repo/releases").is_some());
+        assert!(sanitize_release_url("http://127.0.0.1:8080/dl.dmg").is_some());
+        assert!(sanitize_release_url("http://insecure.example.com/app.dmg").is_none());
+        assert!(sanitize_release_url("javascript:alert(1)").is_none());
+        assert!(sanitize_release_url("file:///Applications/Calculator.app").is_none());
+
+        let payload = json!({
+            "tag_name": "v1.5.0",
+            "html_url": "javascript:alert(1)",
+            "assets": [
+                { "name": "ScholarMind_1.5.0_aarch64.dmg", "browser_download_url": "http://evil.example/app.dmg" },
+                { "name": "ScholarMind_1.5.0_x64.dmg", "browser_download_url": "https://github.com/org/repo/releases/download/v1.5.0/app.dmg" }
+            ]
+        });
+        let parsed = parse_release_feed(&payload).unwrap().unwrap();
+        assert_eq!(parsed.release_page_url, None);
+        assert_eq!(parsed.assets.len(), 1);
+        assert!(parsed.assets[0].download_url.starts_with("https://"));
     }
 }
