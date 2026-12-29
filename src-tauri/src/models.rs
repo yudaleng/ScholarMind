@@ -1,0 +1,335 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretBackendKind {
+    OsKeychain,
+    EncryptedVault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretBackendPreference {
+    #[default]
+    Auto,
+    OsKeychain,
+    EncryptedVault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultProtectionMode {
+    #[default]
+    MachineDerived,
+    MasterPassphrase,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretBackendStatus {
+    pub active_backend: SecretBackendKind,
+    pub preferred_backend: SecretBackendPreference,
+    pub os_keychain_available: bool,
+    pub fallback_reason: Option<String>,
+    pub vault_mode: VaultProtectionMode,
+    pub vault_locked: bool,
+    pub vault_file_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPricing {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    pub currency: String,
+    pub is_free: bool,
+}
+
+impl ModelPricing {
+    pub fn free_cny() -> Self {
+        Self {
+            input_per_million: 0.0,
+            output_per_million: 0.0,
+            currency: "CNY".to_string(),
+            is_free: true,
+        }
+    }
+
+    pub fn cny(input: f64, output: f64) -> Self {
+        Self {
+            input_per_million: input,
+            output_per_million: output,
+            currency: "CNY".to_string(),
+            is_free: input == 0.0 && output == 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPresetInfo {
+    pub id: String,
+    pub name: String,
+    pub default_base_url: String,
+    pub requires_api_key: bool,
+    pub supports_models_api: bool,
+    pub docs_url: String,
+    pub description: String,
+    pub default_model_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderRecord {
+    pub id: String,
+    pub preset: String,
+    pub name: String,
+    pub base_url: String,
+    pub supports_models_api: bool,
+    pub enabled_models: Vec<String>,
+    pub manual_models: Vec<String>,
+    pub model_pricing: HashMap<String, ModelPricing>,
+    pub is_enabled: bool,
+    pub sort_order: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDto {
+    pub id: String,
+    pub preset: String,
+    pub name: String,
+    pub base_url: String,
+    pub supports_models_api: bool,
+    pub enabled_models: Vec<String>,
+    pub manual_models: Vec<String>,
+    pub model_pricing: HashMap<String, ModelPricing>,
+    pub is_enabled: bool,
+    pub sort_order: i64,
+    pub has_api_key: bool,
+    pub requires_api_key: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProviderInput {
+    pub id: Option<String>,
+    pub preset: String,
+    pub name: String,
+    pub base_url: String,
+    pub supports_models_api: bool,
+    #[serde(default)]
+    pub enabled_models: Vec<String>,
+    #[serde(default)]
+    pub manual_models: Vec<String>,
+    pub model_pricing: Option<HashMap<String, ModelPricing>>,
+    #[serde(default = "default_true")]
+    pub is_enabled: bool,
+    pub sort_order: Option<i64>,
+    /// `None` keeps existing key; `Some("")` deletes key; `Some(non_empty)` updates key.
+    pub api_key: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub is_free: bool,
+    pub is_thinking: bool,
+    pub pricing: Option<ModelPricing>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchModelsResult {
+    pub provider_id: String,
+    pub models: Vec<ProviderModelInfo>,
+    pub total_fetched: usize,
+    pub filtered_out: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PingResult {
+    pub provider_id: String,
+    pub model_id: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub reply_preview: Option<String>,
+    pub thinking_protected: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSlot {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub query_generation_slot: Option<ModelSlot>,
+    pub batch_analysis_slot: Option<ModelSlot>,
+    pub pubmed_email: String,
+    pub pubmed_tool: String,
+    pub has_ncbi_api_key: bool,
+    pub has_easyscholar_key: bool,
+    pub default_concurrency: u32,
+    pub default_timeout_secs: u32,
+    pub default_download_limit: u32,
+    pub disable_thinking_for_reasoning_models: bool,
+    pub theme: String,
+    pub language: String,
+    pub onboarding_completed: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            query_generation_slot: None,
+            batch_analysis_slot: None,
+            pubmed_email: String::new(),
+            pubmed_tool: "ScholarMind".to_string(),
+            has_ncbi_api_key: false,
+            has_easyscholar_key: false,
+            default_concurrency: 2,
+            default_timeout_secs: 90,
+            default_download_limit: 20,
+            disable_thinking_for_reasoning_models: true,
+            theme: "system".to_string(),
+            language: "zh-CN".to_string(),
+            onboarding_completed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAppSettingsInput {
+    /// `Some(None)` clears the slot; `Some(Some(slot))` sets it; `None` leaves unchanged.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub query_generation_slot: Option<Option<ModelSlot>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub batch_analysis_slot: Option<Option<ModelSlot>>,
+    pub pubmed_email: Option<String>,
+    pub pubmed_tool: Option<String>,
+    /// `None` keeps existing key; `Some("")` clears key; `Some(val)` stores key.
+    pub ncbi_api_key: Option<String>,
+    /// `None` keeps existing key; `Some("")` clears key; `Some(val)` stores key.
+    pub easyscholar_key: Option<String>,
+    pub default_concurrency: Option<u32>,
+    pub default_timeout_secs: Option<u32>,
+    pub default_download_limit: Option<u32>,
+    pub disable_thinking_for_reasoning_models: Option<bool>,
+    pub theme: Option<String>,
+    pub language: Option<String>,
+    pub onboarding_completed: Option<bool>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateField {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub data_type: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateDto {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub version: i64,
+    pub is_builtin: bool,
+    pub description: String,
+    pub output_language: String,
+    pub fields: Vec<TemplateField>,
+    pub custom_instructions: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EasyScholarTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub sample_journal: String,
+    pub message: String,
+    pub rank_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseCounts {
+    pub papers: i64,
+    pub projects: i64,
+    pub templates: i64,
+    pub providers: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapState {
+    pub app_version: String,
+    pub settings: AppSettings,
+    pub secret_backend: SecretBackendStatus,
+    pub presets: Vec<ProviderPresetInfo>,
+    pub providers: Vec<ProviderDto>,
+    pub templates: Vec<TemplateDto>,
+    pub counts: DatabaseCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDiagnosticSummary {
+    pub id: String,
+    pub preset: String,
+    pub name: String,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub enabled_model_count: usize,
+    pub manual_model_count: usize,
+    pub is_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsReport {
+    pub generated_at: String,
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub app_data_dir: String,
+    pub log_dir: String,
+    pub db_schema_version: i64,
+    pub counts: DatabaseCounts,
+    pub secret_backend: SecretBackendStatus,
+    pub providers: Vec<ProviderDiagnosticSummary>,
+    pub settings: AppSettings,
+}
