@@ -6,6 +6,7 @@ import App from "@/App";
 import "@/i18n";
 import { api } from "@/lib/tauri";
 import { useAppStore } from "@/stores/useAppStore";
+import { useProjectStore } from "@/stores/useProjectStore";
 import type { BootstrapState } from "@/types/ipc";
 
 const mockBootstrap: BootstrapState = {
@@ -115,7 +116,20 @@ describe("ScholarMind App M1 workbench", () => {
       activeSettingsTab: "providers",
       onboardingOpen: false,
     });
+    useProjectStore.setState({
+      projects: [],
+      projectsLoading: false,
+      activeProjectId: null,
+      projectDetail: null,
+      papers: [],
+      papersLoading: false,
+      selectedPaperId: null,
+      selectedPaperDetail: null,
+      downloadProgress: null,
+    });
     vi.spyOn(api, "getBootstrapState").mockResolvedValue(mockBootstrap);
+    vi.spyOn(api, "listProjects").mockResolvedValue([]);
+    vi.spyOn(api, "onPubMedDownloadProgress").mockResolvedValue(() => {});
   });
 
   it("renders workspace readiness, dual model chips, templates, and settings navigation", async () => {
@@ -137,6 +151,14 @@ describe("ScholarMind App M1 workbench", () => {
         screen.getByRole("heading", { name: "通用科研摘要精读" }),
       ).toBeInTheDocument();
       expect(screen.getByText("background_problem")).toBeInTheDocument();
+    });
+
+    // Navigate to Search & Import and verify PubMed default limit = 20 and Local Import tab
+    await user.click(screen.getByRole("button", { name: "检索与导入" }));
+    await waitFor(() => {
+      expect(screen.getByText("PubMed 在线检索")).toBeInTheDocument();
+      expect(screen.getByText("本地多格式导入 (6 种)")).toBeInTheDocument();
+      expect(screen.getByDisplayValue("20")).toBeInTheDocument();
     });
 
     // Navigate to Settings

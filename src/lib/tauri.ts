@@ -1,20 +1,37 @@
 import { invoke } from "@tauri-apps/api/core";
-import { save } from "@tauri-apps/plugin-dialog";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type {
   AppSettings,
   BootstrapState,
+  CreateProjectInput,
   DiagnosticsReport,
   EasyScholarTestResult,
   FetchModelsResult,
+  GeneratedQueryResult,
+  ImportBatchResult,
+  ImportFileItem,
+  InspectedImportFile,
   PingResult,
+  ProjectDetailDto,
+  ProjectPaperDetailDto,
+  ProjectPaperItemDto,
+  ProjectPapersQuery,
+  ProjectSummaryDto,
   ProviderDto,
+  PubMedDownloadProgressEvent,
+  PubMedDownloadRequest,
+  PubMedDownloadSummary,
+  PubMedSearchCountResult,
   SaveProviderInput,
   SecretBackendPreference,
   SecretBackendStatus,
   TemplateDto,
   UpdateAppSettingsInput,
+  UpdateProjectInput,
   VaultProtectionMode,
 } from "@/types/ipc";
 
@@ -77,6 +94,113 @@ export const api = {
     invoke<DiagnosticsReport>("export_diagnostics", {
       savePath: savePath ?? null,
     }),
+
+  // ── M2: Multi-Project Management ────────────────────────────────────────
+  listProjects: () => invoke<ProjectSummaryDto[]>("list_projects"),
+
+  createProject: (input: CreateProjectInput) =>
+    invoke<ProjectSummaryDto>("create_project", { input }),
+
+  updateProject: (projectId: string, input: UpdateProjectInput) =>
+    invoke<ProjectSummaryDto>("update_project", { projectId, input }),
+
+  cloneProjectConfig: (projectId: string, newName?: string) =>
+    invoke<ProjectSummaryDto>("clone_project_config", {
+      projectId,
+      newName: newName ?? null,
+    }),
+
+  deleteProject: (projectId: string) =>
+    invoke<void>("delete_project", { projectId }),
+
+  getProjectDetail: (projectId: string) =>
+    invoke<ProjectDetailDto>("get_project_detail", { projectId }),
+
+  listProjectPapers: (projectId: string, query?: ProjectPapersQuery) =>
+    invoke<ProjectPaperItemDto[]>("list_project_papers", {
+      projectId,
+      query: query ?? null,
+    }),
+
+  getProjectPaperDetail: (projectId: string, paperId: string) =>
+    invoke<ProjectPaperDetailDto>("get_project_paper_detail", {
+      projectId,
+      paperId,
+    }),
+
+  removeProjectPapers: (projectId: string, paperIds: string[]) =>
+    invoke<number>("remove_project_papers", { projectId, paperIds }),
+
+  // ── M2: PubMed Online Search & Cancelable Download ──────────────────────
+  generatePubMedQuery: (question: string) =>
+    invoke<GeneratedQueryResult>("generate_pubmed_query", { question }),
+
+  searchPubMedCount: (query: string) =>
+    invoke<PubMedSearchCountResult>("search_pubmed_count", { query }),
+
+  downloadPubMedPapers: (projectId: string, request: PubMedDownloadRequest) =>
+    invoke<PubMedDownloadSummary>("download_pubmed_papers", {
+      projectId,
+      request,
+    }),
+
+  cancelPubMedDownload: (projectId: string) =>
+    invoke<boolean>("cancel_pubmed_download", { projectId }),
+
+  onPubMedDownloadProgress: async (
+    handler: (payload: PubMedDownloadProgressEvent) => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<PubMedDownloadProgressEvent>(
+      "pubmed://download-progress",
+      (event) => handler(event.payload),
+    );
+  },
+
+  // ── M2: Local Multi-Format Importers ────────────────────────────────────
+  inspectImportFiles: (paths: string[]) =>
+    invoke<InspectedImportFile[]>("inspect_import_files", { paths }),
+
+  importLocalFiles: (projectId: string, files: ImportFileItem[]) =>
+    invoke<ImportBatchResult>("import_local_files", { projectId, files }),
+
+  chooseImportFiles: async (): Promise<string[]> => {
+    if (!isTauriRuntime()) return [];
+    const selected = await open({
+      title: "选择文献导出文件（可多选）",
+      multiple: true,
+      filters: [
+        {
+          name: "文献数据文件",
+          extensions: ["xls", "xlsx", "txt", "nbib", "ris", "bib"],
+        },
+      ],
+    });
+    if (!selected) return [];
+    return Array.isArray(selected) ? selected : [selected];
+  },
+
+  onWindowFileDrop: async (
+    handler: (paths: string[], eventType: "enter" | "over" | "drop" | "leave") => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    const webview = getCurrentWebview();
+    return webview.onDragDropEvent((event) => {
+      if (event.payload.type === "drop") {
+        handler(event.payload.paths, "drop");
+      } else if (event.payload.type === "enter") {
+        handler(event.payload.paths, "enter");
+      } else if (event.payload.type === "leave") {
+        handler([], "leave");
+      } else {
+        handler([], "over");
+      }
+    });
+  },
 
   chooseDiagnosticsSavePath: async (): Promise<string | null> => {
     if (!isTauriRuntime()) return null;

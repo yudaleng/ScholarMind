@@ -11,15 +11,41 @@ import { SearchImportPage } from "@/features/search/SearchImportPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
 import { TemplatesPage } from "@/features/templates/TemplatesPage";
 import { WorkspacePage } from "@/features/workspace/WorkspacePage";
+import { api } from "@/lib/tauri";
 import { useAppStore } from "@/stores/useAppStore";
+import { useProjectStore } from "@/stores/useProjectStore";
 
 export function App() {
   const { t } = useTranslation();
-  const { loading, initError, activeSection, bootstrap } = useAppStore();
+  const { loading, initialized, initError, activeSection, bootstrap } =
+    useAppStore();
+  const { loadProjects, setDownloadProgress } = useProjectStore();
 
   React.useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  React.useEffect(() => {
+    if (initialized) {
+      void loadProjects().catch(() => {
+        // Handled cleanly in individual views
+      });
+    }
+  }, [initialized, loadProjects]);
+
+  React.useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void api
+      .onPubMedDownloadProgress((payload) => {
+        setDownloadProgress(payload);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [setDownloadProgress]);
 
   if (loading) {
     return (

@@ -19,6 +19,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { ProjectSidebarPanel } from "@/features/projects/ProjectSidebarPanel";
 import {
   computeQuickToggleTheme,
   getSystemColorScheme,
@@ -56,7 +57,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  // Global desktop keyboard shortcuts: Cmd/Ctrl+B (sidebar), Cmd/Ctrl+, (settings)
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey)) return;
@@ -100,11 +100,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <aside
         className={cn(
           "flex h-full shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] transition-[width] duration-150",
-          sidebarCollapsed ? "w-[60px]" : "w-[236px]",
+          sidebarCollapsed ? "w-[60px]" : "w-[244px]",
         )}
       >
         {/* Brand Header */}
-        <div className="flex h-13 items-center justify-between border-b border-[var(--border-subtle)] px-3">
+        <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <BrandMark className="h-7 w-7 shrink-0" />
             {!sidebarCollapsed && (
@@ -140,7 +140,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         {/* Navigation Links */}
-        <nav className="flex-1 space-y-1 p-2" aria-label="主导航">
+        <nav className="shrink-0 space-y-0.5 p-2" aria-label="主导航">
           {sidebarCollapsed && (
             <div className="mb-2 flex justify-center">
               <Tooltip>
@@ -172,8 +172,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 type="button"
                 onClick={() => setActiveSection(item.id)}
                 className={cn(
-                  "flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-[13px] font-medium transition-colors cursor-pointer",
-                  sidebarCollapsed && "justify-center px-0",
+                  "flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors cursor-pointer",
+                  sidebarCollapsed && "justify-center px-0 py-2",
                   active
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs ring-1 ring-[var(--border-default)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]",
@@ -214,19 +214,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
 
+        {/* Multi-project list panel */}
+        {!sidebarCollapsed ? <ProjectSidebarPanel /> : <div className="flex-1" />}
+
         {/* Bottom-left: Dual Model Slot Chips + Quick Theme Switch */}
-        <div className="border-t border-[var(--border-subtle)] p-2.5 space-y-2">
+        <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-2.5">
           {!sidebarCollapsed && (
             <button
               type="button"
               onClick={() => openSettingsTab("slots")}
-              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-2.5 text-left transition-colors hover:border-[var(--border-strong)] cursor-pointer"
+              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-2 text-left transition-colors hover:border-[var(--border-strong)] cursor-pointer"
             >
               <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 <Cpu className="h-3 w-3 text-[var(--accent-primary)]" />
                 双模型槽位状态
               </div>
-              <div className="mt-2 space-y-1.5 text-[11px]">
+              <div className="mt-1.5 space-y-1 text-[11px]">
                 <SlotChipRow
                   label={t("nav.querySlot")}
                   modelId={settings.queryGenerationSlot?.modelId}
@@ -276,7 +279,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       {/* Main Content Scroll Canvas */}
-      <main className="flex-1 overflow-y-auto px-6 py-6 md:px-8">{children}</main>
+      <main className="flex-1 overflow-y-auto px-6 py-5 md:px-8">{children}</main>
     </div>
   );
 }

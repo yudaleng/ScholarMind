@@ -204,3 +204,233 @@ export interface IpcErrorShape {
   details?: string | null;
   retryable?: boolean;
 }
+
+// ── M2: Multi-Project, PubMed & Importers Types ───────────────────────────
+
+export type ProjectSourceMode = "pubmed_online" | "local_import" | "mixed";
+export type ProjectStatus =
+  | "idle"
+  | "downloading"
+  | "running"
+  | "paused"
+  | "completed"
+  | "failed";
+
+export interface ProjectSummaryDto {
+  id: string;
+  name: string;
+  description: string;
+  sourceMode: ProjectSourceMode | string;
+  queryQuestion: string | null;
+  aiGeneratedQuery: string | null;
+  executedQuery: string | null;
+  pubmedHitCount: number | null;
+  downloadLimit: number;
+  templateId: string | null;
+  templateVersion: number | null;
+  templateName: string | null;
+  selectedMetrics: string[];
+  status: ProjectStatus | string;
+  pauseReason: string | null;
+  paperCount: number;
+  analyzedCount: number;
+  reusedCacheCount: number;
+  includeCount: number;
+  excludeCount: number;
+  maybeCount: number;
+  unreviewedCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CreateProjectInput {
+  name: string;
+  description?: string;
+  sourceMode?: ProjectSourceMode;
+  templateId?: string;
+  downloadLimit?: number;
+  selectedMetrics?: string[];
+}
+
+export interface UpdateProjectInput {
+  name?: string;
+  description?: string;
+  sourceMode?: ProjectSourceMode;
+  templateId?: string;
+  downloadLimit?: number;
+  selectedMetrics?: string[];
+}
+
+export interface DataQualityAudit {
+  totalPapers: number;
+  reusedCacheCount: number;
+  sourceBreakdown: Record<string, number>;
+  titleCovered: number;
+  authorsCovered: number;
+  journalCovered: number;
+  doiCovered: number;
+  abstractCovered: number;
+  titleMissing: number;
+  authorsMissing: number;
+  journalMissing: number;
+  doiMissing: number;
+  abstractMissing: number;
+  titleRate: number;
+  authorsRate: number;
+  journalRate: number;
+  doiRate: number;
+  abstractRate: number;
+  overallCompleteness: number;
+}
+
+export interface ProjectDetailDto {
+  project: ProjectSummaryDto;
+  quality: DataQualityAudit;
+}
+
+export type PaperSortBy = "imported_desc" | "year_desc" | "year_asc" | "title_asc";
+
+export interface ProjectPapersQuery {
+  search?: string;
+  sourceType?: string;
+  sortBy?: PaperSortBy;
+}
+
+export interface ProjectPaperItemDto {
+  paperId: string;
+  projectPaperId: string;
+  title: string;
+  authors: string[];
+  journalFull: string | null;
+  journalAbbr: string | null;
+  publicationYear: number | null;
+  doi: string | null;
+  pmid: string | null;
+  hasAbstract: boolean;
+  sourceType: string;
+  sourceFile: string | null;
+  screeningStatus: string;
+  screeningNote: string | null;
+  reusedFromCache: boolean;
+  activeAnalysisId: string | null;
+  analysisStatus: string | null;
+  createdAt: number;
+}
+
+export interface AnalysisSummaryDto {
+  id: string;
+  templateId: string;
+  templateVersion: number;
+  modelId: string;
+  status: string;
+  updatedAt: number;
+}
+
+export interface ProjectPaperDetailDto {
+  paperId: string;
+  projectPaperId: string;
+  title: string;
+  authors: string[];
+  journalFull: string | null;
+  journalAbbr: string | null;
+  publicationYear: number | null;
+  doi: string | null;
+  pmid: string | null;
+  keywords: string[];
+  abstractText: string | null;
+  extraFields: Record<string, unknown>;
+  sourceType: string;
+  sourceFile: string | null;
+  screeningStatus: string;
+  screeningNote: string | null;
+  reusedFromCache: boolean;
+  analysisSummary: AnalysisSummaryDto | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GeneratedQueryResult {
+  query: string;
+  providerId: string;
+  modelId: string;
+  thinkingProtected: boolean;
+}
+
+export interface PubMedSearchCountResult {
+  hitCount: number;
+  webEnv: string;
+  queryKey: string;
+  queryTranslation: string;
+}
+
+export interface PubMedDownloadRequest {
+  query: string;
+  question?: string;
+  aiGeneratedQuery?: string;
+  limit: number;
+  webEnv?: string;
+  queryKey?: string;
+  hitCount?: number;
+}
+
+export interface PubMedDownloadProgressEvent {
+  projectId: string;
+  fetched: number;
+  target: number;
+  insertedNew: number;
+  deduplicatedMerged: number;
+  reusedCache: number;
+  status: "running" | "completed" | "cancelled" | "failed" | string;
+  message: string;
+}
+
+export interface PubMedDownloadSummary {
+  projectId: string;
+  fetched: number;
+  target: number;
+  insertedNew: number;
+  deduplicatedMerged: number;
+  reusedCache: number;
+  cancelled: boolean;
+  message: string;
+}
+
+export type LocalImportSourceType =
+  | "wos"
+  | "pubmed"
+  | "sciencedirect"
+  | "ris"
+  | "bibtex"
+  | "auto";
+
+export interface InspectedImportFile {
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+  detectedSourceType: string;
+  supported: boolean;
+  note: string | null;
+}
+
+export interface ImportFileItem {
+  path: string;
+  sourceType: string;
+}
+
+export interface FileImportSummary {
+  path: string;
+  fileName: string;
+  sourceType: string;
+  parsedCount: number;
+  warnings: string[];
+}
+
+export interface ImportBatchResult {
+  projectId: string;
+  totalParsed: number;
+  insertedNew: number;
+  deduplicatedMerged: number;
+  reusedCache: number;
+  files: FileImportSummary[];
+  warnings: string[];
+}
