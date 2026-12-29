@@ -291,6 +291,7 @@ export interface DataQualityAudit {
 export interface ProjectDetailDto {
   project: ProjectSummaryDto;
   quality: DataQualityAudit;
+  boundTemplate?: TemplateDto | null;
 }
 
 export type PaperSortBy = "imported_desc" | "year_desc" | "year_asc" | "title_asc";
@@ -557,6 +558,7 @@ export interface BatchProgressSnapshot {
   totalPromptTokens: number;
   totalCompletionTokens: number;
   estimatedCostUsd: number;
+  costCurrency?: string | null;
   topFailureReasons: FailureReasonCount[];
   logs: BatchLogEntry[];
 }

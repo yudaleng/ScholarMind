@@ -124,6 +124,13 @@ export function normalizeReviewFilterForIpc(
  * so single-key screening shortcuts (`j/k/1/2/3/0`) never interfere with typing or modals.
  */
 export function isEditableEventTarget(target: EventTarget | null): boolean {
+  // P2-7: Block background table screening shortcuts whenever any modal/dialog is open
+  if (
+    typeof document !== "undefined" &&
+    document.querySelector('[role="dialog"], [role="alertdialog"]')
+  ) {
+    return true;
+  }
   if (!target || typeof target !== "object") return false;
   const el = target as HTMLElement;
   const tag = (el.tagName || "").toUpperCase();

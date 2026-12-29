@@ -30,9 +30,9 @@ export const enUS = {
   workspace: {
     title: "Project Workspace",
     subtitle: "Multi-project overview, cross-project deduplication, and literature screening",
-    emptyTitle: "Workbench Foundation Ready",
+    emptyTitle: "Workbench Ready",
     emptyDesc:
-      "Local SQLite storage (UUIDv7 sync-friendly schema), secure secret storage, and 3 built-in templates are initialized. PubMed search and 6-format import arrive in M2.",
+      "Local SQLite storage (UUIDv7 sync-friendly schema), secure secret storage, and 3 built-in templates are initialized. Create a project or import literature to get started.",
     readinessTitle: "Readiness Checklist",
     configureNow: "Open Settings",
     openWizard: "Reopen Setup Wizard",
@@ -41,15 +41,15 @@ export const enUS = {
   searchImport: {
     title: "Search & Import",
     subtitle: "PubMed online search with AI query generation and 6 local citation formats",
-    comingM2Title: "Multi-source Ingestion Engine Arrives in M2",
+    comingM2Title: "Multi-source Literature Ingestion",
     comingM2Desc:
-      "Database tables and deduplication indexes are ready for PubMed esearch/efetch and WoS, PubMed MEDLINE/NBIB, ScienceDirect, RIS, and BibTeX imports.",
+      "Retrieve directly from PubMed (esearch + efetch) or import Web of Science, PubMed MEDLINE/NBIB, ScienceDirect, RIS, and BibTeX files.",
   },
   templates: {
     title: "Template Center",
     subtitle: "Structured extraction templates and live System Prompt preview",
     builtinBadge: "Built-in",
-    readonlyNotice: "M1 provides read-only preview of 3 built-in templates. Custom template editing and JSON sharing arrive in M3.",
+    readonlyNotice: "Built-in templates are read-only. Duplicate any template to customize fields, version snapshots, and JSON sharing.",
     fieldsHeading: "Structured Extraction Fields",
     promptHeading: "Live System Prompt Preview",
     copyPrompt: "Copy Prompt",

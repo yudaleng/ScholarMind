@@ -443,15 +443,25 @@ export function ExportDialog({
                   </div>
                 </div>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onClick={() => void handleOpenExportedFile()}
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                打开文件
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void api.revealLocalFile(lastResult.outputPath)}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  定位文件
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void handleOpenExportedFile()}
+                >
+                  打开文件
+                </Button>
+              </div>
             </div>
           )}
         </div>

@@ -25,6 +25,13 @@ export function applyThemePreference(pref: ThemePreference): void {
   }
   meta.content = metaContent;
 
+  // P1-3: Synchronize data-theme attribute for full compatibility across macOS 12-14.4 & Ubuntu 22.04 WebView
+  if (pref === "system") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = pref;
+  }
+
   try {
     if (pref === "system") {
       localStorage.removeItem(STORAGE_KEY);

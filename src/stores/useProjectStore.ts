@@ -86,6 +86,10 @@ interface ProjectStoreState {
   setDownloadProgress: (event: PubMedDownloadProgressEvent | null) => void;
 }
 
+let projectLoadSeq = 0;
+let papersLoadSeq = 0;
+let paperDetailSeq = 0;
+
 export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   projects: [],
   projectsLoading: false,
@@ -129,6 +133,10 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
         set({
           projectDetail: null,
           papers: [],
+          journalMetrics: {},
+          batchSnapshot: null,
+          downloadProgress: null,
+          reviewFilter: { ...DEFAULT_REVIEW_FILTER },
           selectedPaperIds: [],
           selectedPaperId: null,
           selectedPaperDetail: null,
@@ -143,6 +151,9 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   },
 
   selectProject: async (projectId) => {
+    projectLoadSeq += 1;
+    papersLoadSeq += 1;
+    paperDetailSeq += 1;
     set({
       activeProjectId: projectId,
       selectedPaperId: null,
@@ -152,7 +163,13 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
       reviewFilter: { ...DEFAULT_REVIEW_FILTER },
     });
     if (!projectId) {
-      set({ projectDetail: null, papers: [] });
+      set({
+        projectDetail: null,
+        papers: [],
+        journalMetrics: {},
+        batchSnapshot: null,
+        downloadProgress: null,
+      });
       return;
     }
     await get().refreshActiveProject();
@@ -161,6 +178,8 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   refreshActiveProject: async () => {
     const projectId = get().activeProjectId;
     if (!projectId) return;
+    const reqSeq = ++projectLoadSeq;
+    const papersSeq = ++papersLoadSeq;
     set({ papersLoading: true });
     try {
       const filter = normalizeReviewFilterForIpc(get().reviewFilter);
@@ -170,6 +189,14 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
         api.getProjectJournalMetrics(projectId).catch(() => ({})),
         api.getBatchRuntimeStatus(projectId).catch(() => null),
       ]);
+      // P1-6: Discard stale async responses if user switched projects while in flight
+      if (
+        reqSeq !== projectLoadSeq ||
+        papersSeq !== papersLoadSeq ||
+        get().activeProjectId !== projectId
+      ) {
+        return;
+      }
       const validIds = new Set(papers.map((p) => p.paperId));
       set((s) => ({
         projectDetail: detail,
@@ -183,7 +210,9 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
         ),
       }));
     } catch (err) {
-      set({ papersLoading: false });
+      if (reqSeq === projectLoadSeq) {
+        set({ papersLoading: false });
+      }
       throw err;
     }
   },
@@ -248,7 +277,17 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
     if (nextActive) {
       await get().refreshActiveProject();
     } else {
-      set({ projectDetail: null, papers: [] });
+      projectLoadSeq += 1;
+      papersLoadSeq += 1;
+      paperDetailSeq += 1;
+      set({
+        projectDetail: null,
+        papers: [],
+        journalMetrics: {},
+        batchSnapshot: null,
+        downloadProgress: null,
+        reviewFilter: { ...DEFAULT_REVIEW_FILTER },
+      });
     }
   },
 
@@ -268,10 +307,14 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   fetchPapersForActiveProject: async () => {
     const projectId = get().activeProjectId;
     if (!projectId) return;
+    const reqSeq = ++papersLoadSeq;
     set({ papersLoading: true });
     try {
       const filter = normalizeReviewFilterForIpc(get().reviewFilter);
       const papers = await api.listReviewPapers(projectId, filter);
+      if (reqSeq !== papersLoadSeq || get().activeProjectId !== projectId) {
+        return;
+      }
       const validIds = new Set(papers.map((p) => p.paperId));
       set((s) => ({
         papers,
@@ -279,7 +322,9 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
         papersLoading: false,
       }));
     } catch (err) {
-      set({ papersLoading: false });
+      if (reqSeq === papersLoadSeq) {
+        set({ papersLoading: false });
+      }
       throw err;
     }
   },
@@ -300,11 +345,13 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
 
   selectPaper: async (paperId) => {
     const projectId = get().activeProjectId;
+    const reqSeq = ++paperDetailSeq;
     if (!paperId || !projectId) {
       set({
         selectedPaperId: null,
         selectedPaperDetail: null,
         selectedPaperAnalysis: null,
+        paperDetailLoading: false,
       });
       return;
     }
@@ -314,13 +361,22 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
         api.getProjectPaperDetail(projectId, paperId),
         api.getPaperAnalysisDetail(projectId, paperId).catch(() => null),
       ]);
+      if (
+        reqSeq !== paperDetailSeq ||
+        get().activeProjectId !== projectId ||
+        get().selectedPaperId !== paperId
+      ) {
+        return;
+      }
       set({
         selectedPaperDetail: detail,
         selectedPaperAnalysis: analysis,
         paperDetailLoading: false,
       });
     } catch (err) {
-      set({ paperDetailLoading: false });
+      if (reqSeq === paperDetailSeq) {
+        set({ paperDetailLoading: false });
+      }
       throw err;
     }
   },

@@ -65,6 +65,27 @@ export function ProjectSidebarPanel() {
     }
   }, [templates, newTemplateId]);
 
+  // P2-6: Close project action menu on outside click or Escape key
+  React.useEffect(() => {
+    if (!menuProjectId) return;
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('[data-project-menu="true"]')) return;
+      setMenuProjectId(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuProjectId(null);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuProjectId]);
+
   const filtered = projects.filter((p) =>
     p.name.toLowerCase().includes(filter.trim().toLowerCase()),
   );
@@ -233,6 +254,11 @@ export function ProjectSidebarPanel() {
                           下载中
                         </Badge>
                       )}
+                      {project.status === "running" && (
+                        <Badge variant="default" className="px-1 py-0 text-[9px]">
+                          分析中
+                        </Badge>
+                      )}
                       {project.status === "paused" && (
                         <Badge variant="warning" className="px-1 py-0 text-[9px]">
                           已暂停
@@ -258,7 +284,10 @@ export function ProjectSidebarPanel() {
                 </button>
 
                 {menuOpen && (
-                  <div className="absolute right-1 top-8 z-30 w-32 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] p-1 shadow-md">
+                  <div
+                    data-project-menu="true"
+                    className="absolute right-1 top-8 z-30 w-32 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] p-1 shadow-md"
+                  >
                     <button
                       type="button"
                       onClick={() => {

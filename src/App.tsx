@@ -79,41 +79,58 @@ export function App() {
 
   // Global Tauri event subscriptions (PubMed download, Batch monitor, Close guard)
   React.useEffect(() => {
+    let disposed = false;
     const cleanups: Array<() => void> = [];
-    void api
-      .onPubMedDownloadProgress((payload) => {
+    const register = (promise: Promise<() => void>) => {
+      void promise.then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          cleanups.push(fn);
+        }
+      });
+    };
+
+    register(
+      api.onPubMedDownloadProgress((payload) => {
         setDownloadProgress(payload);
-      })
-      .then((fn) => cleanups.push(fn));
+      }),
+    );
 
-    void api
-      .onBatchProgress((payload) => {
+    register(
+      api.onBatchProgress((payload) => {
         applyBatchSnapshot(payload);
-      })
-      .then((fn) => cleanups.push(fn));
+      }),
+    );
 
-    void api
-      .onBatchState((payload) => {
+    register(
+      api.onBatchState((payload) => {
         applyBatchSnapshot(payload);
         if (payload.status !== "running") {
           void refreshActiveProject().catch(() => {});
+          // P2-4: Auto-refresh open detail drawer when single rerun or batch settles
+          const st = useProjectStore.getState();
+          if (st.activeProjectId === payload.projectId && st.selectedPaperId) {
+            void st.selectPaper(st.selectedPaperId).catch(() => {});
+          }
         }
-      })
-      .then((fn) => cleanups.push(fn));
+      }),
+    );
 
-    void api
-      .onBatchLog(({ projectId, entry }) => {
+    register(
+      api.onBatchLog(({ projectId, entry }) => {
         appendBatchLog(projectId, entry);
-      })
-      .then((fn) => cleanups.push(fn));
+      }),
+    );
 
-    void api
-      .onCloseRequestedWhileRunning(() => {
+    register(
+      api.onCloseRequestedWhileRunning(() => {
         setCloseGuardOpen(true);
-      })
-      .then((fn) => cleanups.push(fn));
+      }),
+    );
 
     return () => {
+      disposed = true;
       for (const fn of cleanups) {
         fn();
       }

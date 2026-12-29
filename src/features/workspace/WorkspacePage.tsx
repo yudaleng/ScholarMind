@@ -87,7 +87,6 @@ export function WorkspacePage() {
     setReviewFilter,
     resetReviewFilter,
     fetchPapersForActiveProject,
-    refreshActiveProject,
     togglePaperSelection,
     setSelectedPaperIds,
     clearPaperSelection,
@@ -110,10 +109,20 @@ export function WorkspacePage() {
 
   const filterKey = JSON.stringify(reviewFilter);
   const activeProjectId = projectDetail?.project.id ?? null;
+  const lastFetchedFilterRef = React.useRef<{
+    projectId: string | null;
+    filterKey: string;
+  }>({ projectId: null, filterKey });
 
-  // Debounced multi-dimensional filter refresh
+  // Debounced multi-dimensional filter refresh (P2-7: skip redundant double fetch on project switch)
   React.useEffect(() => {
     if (!activeProjectId) return;
+    if (lastFetchedFilterRef.current.projectId !== activeProjectId) {
+      lastFetchedFilterRef.current = { projectId: activeProjectId, filterKey };
+      return;
+    }
+    if (lastFetchedFilterRef.current.filterKey === filterKey) return;
+    lastFetchedFilterRef.current = { projectId: activeProjectId, filterKey };
     const timer = window.setTimeout(() => {
       void fetchPapersForActiveProject();
     }, 180);
@@ -243,12 +252,6 @@ export function WorkspacePage() {
         title: "已提交单篇强制重跑（不影响其他项目快照）",
         variant: "success",
       });
-      window.setTimeout(() => {
-        void refreshActiveProject();
-        if (selectedPaperId === paperId) {
-          void selectPaper(paperId);
-        }
-      }, 1200);
     } catch (err) {
       pushToast({
         title: "单篇重跑失败",
@@ -388,8 +391,14 @@ export function WorkspacePage() {
       batchSnapshot?.status === "running" || project.status === "running";
     const isBatchPaused =
       batchSnapshot?.status === "paused" || project.status === "paused";
+    // P1-1: Prefer backend-returned projectDetail.boundTemplate so frozen v1 templates stay visible after v2 upgrade
     const boundTemplate =
-      templates.find((tpl) => tpl.id === project.templateId) ?? null;
+      projectDetail.boundTemplate ??
+      templates.find((tpl) => tpl.id === project.templateId) ??
+      null;
+    const isFrozenHistoricalTemplate = Boolean(
+      boundTemplate && !templates.some((tpl) => tpl.id === boundTemplate.id),
+    );
 
     return (
       <div className="mx-auto flex h-full max-w-7xl flex-col gap-3.5">
@@ -430,6 +439,11 @@ export function WorkspacePage() {
                   <SelectValue placeholder="绑定提取模板" />
                 </SelectTrigger>
                 <SelectContent>
+                  {isFrozenHistoricalTemplate && boundTemplate && (
+                    <SelectItem value={boundTemplate.id}>
+                      {boundTemplate.name} (v{boundTemplate.version} · 已冻结旧版)
+                    </SelectItem>
+                  )}
                   {templates.map((tpl) => (
                     <SelectItem key={tpl.id} value={tpl.id}>
                       {tpl.name} (v{tpl.version})

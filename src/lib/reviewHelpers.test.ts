@@ -55,6 +55,12 @@ describe("reviewHelpers (M4)", () => {
     expect(isEditableEventTarget(insideDialog)).toBe(true);
     expect(isEditableEventTarget(regularRow)).toBe(false);
     expect(isEditableEventTarget(null)).toBe(false);
+
+    // P2-7: Even if event.target is document.body, an open [role="dialog"] in DOM blocks background shortcuts
+    document.body.appendChild(dialog);
+    expect(isEditableEventTarget(document.body)).toBe(true);
+    document.body.removeChild(dialog);
+    expect(isEditableEventTarget(document.body)).toBe(false);
   });
 
   it("builds export column options with selected metrics and bound template fields and resolves scope counts", () => {

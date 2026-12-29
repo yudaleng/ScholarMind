@@ -141,6 +141,16 @@ function PubMedOnlineTab() {
   );
   const [newProjectName, setNewProjectName] = React.useState("");
 
+  // P2-6: Auto-fallback target project if the selected project is deleted from sidebar
+  React.useEffect(() => {
+    if (
+      targetProjectMode !== NEW_PROJECT_VALUE &&
+      !projects.some((p) => p.id === targetProjectMode)
+    ) {
+      setTargetProjectMode(activeProjectId ?? NEW_PROJECT_VALUE);
+    }
+  }, [projects, activeProjectId, targetProjectMode]);
+
   const [downloadingProjectId, setDownloadingProjectId] = React.useState<
     string | null
   >(null);
@@ -654,6 +664,15 @@ function LocalImportTab() {
   );
   const [newProjectName, setNewProjectName] = React.useState("");
   const [importing, setImporting] = React.useState(false);
+
+  React.useEffect(() => {
+    if (
+      targetProjectMode !== NEW_PROJECT_VALUE &&
+      !projects.some((p) => p.id === targetProjectMode)
+    ) {
+      setTargetProjectMode(activeProjectId ?? NEW_PROJECT_VALUE);
+    }
+  }, [projects, activeProjectId, targetProjectMode]);
   const [importResult, setImportResult] =
     React.useState<ImportBatchResult | null>(null);
 
@@ -685,8 +704,9 @@ function LocalImportTab() {
     [pushToast],
   );
 
-  // Listen for native Tauri drag-and-drop events
+  // Listen for native Tauri drag-and-drop events (P1-6: disposed guard prevents StrictMode listener leaks)
   React.useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void api
       .onWindowFileDrop((paths, type) => {
@@ -700,9 +720,14 @@ function LocalImportTab() {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [inspectAndEnqueue]);

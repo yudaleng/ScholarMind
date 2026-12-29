@@ -301,9 +301,16 @@ export function PaperDetailDrawer({
               type="button"
               variant="outline"
               size="sm"
-              onClick={() =>
-                void api.openExternalUrl(`https://doi.org/${detail.doi}`)
-              }
+              onClick={() => {
+                const cleanDoi = detail.doi!
+                  .trim()
+                  .replace(/^https?:\/\/(dx\.)?doi\.org\//i, "")
+                  .replace(/^doi:/i, "")
+                  .trim();
+                if (cleanDoi) {
+                  void api.openExternalUrl(`https://doi.org/${cleanDoi}`);
+                }
+              }}
             >
               DOI: {detail.doi}
               <ExternalLink className="h-3 w-3" />

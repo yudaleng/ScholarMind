@@ -60,6 +60,7 @@ interface AppStoreState {
   setUpdateDialogOpen: (open: boolean) => void;
 
   bootstrap: () => Promise<void>;
+  reloadAfterImport: () => Promise<void>;
   refreshProviders: () => Promise<void>;
   refreshTemplates: () => Promise<TemplateDto[]>;
   loadMetricCatalog: () => Promise<MetricDefinition[]>;
@@ -151,6 +152,21 @@ export const useAppStore = create<AppStoreState>((set) => ({
         initError: extractErrorMessage(err),
       });
     }
+  },
+
+  reloadAfterImport: async () => {
+    const state = await api.getBootstrapState();
+    applyThemePreference(state.settings.theme);
+    await i18n.changeLanguage(state.settings.language);
+    set({
+      appVersion: state.appVersion,
+      settings: state.settings,
+      secretBackend: state.secretBackend,
+      presets: state.presets,
+      providers: state.providers,
+      templates: state.templates,
+      counts: state.counts,
+    });
   },
 
   refreshProviders: async () => {

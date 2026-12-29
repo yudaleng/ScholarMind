@@ -25,6 +25,7 @@ describe("theme utilities", () => {
         .querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
         ?.getAttribute("content"),
     ).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
     expect(readStoredThemePreference()).toBe("dark");
 
     applyThemePreference("system");
@@ -33,6 +34,7 @@ describe("theme utilities", () => {
         .querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
         ?.getAttribute("content"),
     ).toBe("light dark");
+    expect(document.documentElement.dataset.theme).toBeUndefined();
     expect(readStoredThemePreference()).toBe("system");
   });
 });

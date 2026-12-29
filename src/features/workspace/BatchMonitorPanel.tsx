@@ -134,7 +134,7 @@ export function BatchMonitorPanel({
             <span className="font-mono-code text-[11px] text-[var(--text-muted)]">
               Tokens: {(snapshot.totalPromptTokens + snapshot.totalCompletionTokens).toLocaleString()}
               {snapshot.estimatedCostUsd > 0 &&
-                ` · ≈ ¥${snapshot.estimatedCostUsd.toFixed(4)}`}
+                ` · ≈ ${snapshot.costCurrency === "USD" ? "$" : snapshot.costCurrency === "CNY" ? "¥" : ""}${snapshot.estimatedCostUsd.toFixed(4)}${snapshot.costCurrency && snapshot.costCurrency !== "USD" && snapshot.costCurrency !== "CNY" ? ` ${snapshot.costCurrency}` : ""}`}
             </span>
             {isRunning && (
               <Button

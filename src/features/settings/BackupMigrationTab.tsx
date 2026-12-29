@@ -32,7 +32,7 @@ import type {
 
 export function BackupMigrationTab() {
   const { pushToast } = useToast();
-  const { bootstrap, refreshTemplates, refreshProviders } = useAppStore();
+  const { reloadAfterImport } = useAppStore();
   const { loadProjects } = useProjectStore();
 
   const [exportingFull, setExportingFull] = React.useState(false);
@@ -111,12 +111,7 @@ export function BackupMigrationTab() {
     try {
       const result = await api.importBackupArchive(preview.archivePath);
       setLastImport(result);
-      await Promise.all([
-        bootstrap(),
-        refreshTemplates(),
-        refreshProviders(),
-        loadProjects(),
-      ]);
+      await Promise.all([reloadAfterImport(), loadProjects()]);
       pushToast({
         title: "备份合并导入完成",
         description: `新增 ${result.importedPapers} 篇（合并 ${result.mergedPapers} 篇）、项目 ${result.importedProjects} 个、分析结果 ${result.importedAnalysisResults} 条`,
@@ -195,7 +190,7 @@ export function BackupMigrationTab() {
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => void api.openLocalFile(lastExport.outputPath)}
+                onClick={() => void api.revealLocalFile(lastExport.outputPath)}
               >
                 <FolderOpen className="h-3.5 w-3.5" />
                 定位文件

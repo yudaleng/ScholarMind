@@ -391,6 +391,9 @@ export const api = {
 
   openLocalFile: (path: string) => invoke<void>("open_local_file", { path }),
 
+  revealLocalFile: (path: string) =>
+    invoke<void>("reveal_local_file", { path }),
+
   exportFullBackup: (outputPath: string) =>
     invoke<BackupExportResult>("export_full_backup", { outputPath }),
 

@@ -101,28 +101,33 @@ export function OnboardingWizard() {
     setBatchModel(hint);
   };
 
+  // P0-2: Only initialize step=1 and form defaults on false -> true open edge;
+  // NEVER reset step when saving providers/settings updates Zustand store!
+  const wasOpenRef = React.useRef(false);
   React.useEffect(() => {
-    if (onboardingOpen) {
-      setStep(1);
-      setPubmedEmail(settings.pubmedEmail);
-      const first = providers[0] ?? null;
-      if (first) {
-        setActiveProvider(first);
-        setSelectedPresetId(first.preset);
-        setBaseUrl(first.baseUrl);
-        const models = getAllProviderModels(first);
-        setQueryModel(
-          settings.queryGenerationSlot?.modelId ?? models[0] ?? "",
-        );
-        setBatchModel(settings.batchAnalysisSlot?.modelId ?? models[0] ?? "");
-      } else {
-        const sf = presets.find((p) => p.id === "siliconflow");
-        if (sf) {
-          setSelectedPresetId(sf.id);
-          setBaseUrl(sf.defaultBaseUrl);
-          setQueryModel(sf.defaultModelHint);
-          setBatchModel(sf.defaultModelHint);
-        }
+    const justOpened = onboardingOpen && !wasOpenRef.current;
+    wasOpenRef.current = onboardingOpen;
+    if (!justOpened) return;
+
+    setStep(1);
+    setPubmedEmail(settings.pubmedEmail);
+    const first = providers[0] ?? null;
+    if (first) {
+      setActiveProvider(first);
+      setSelectedPresetId(first.preset);
+      setBaseUrl(first.baseUrl);
+      const models = getAllProviderModels(first);
+      setQueryModel(
+        settings.queryGenerationSlot?.modelId ?? models[0] ?? "",
+      );
+      setBatchModel(settings.batchAnalysisSlot?.modelId ?? models[0] ?? "");
+    } else {
+      const sf = presets.find((p) => p.id === "siliconflow");
+      if (sf) {
+        setSelectedPresetId(sf.id);
+        setBaseUrl(sf.defaultBaseUrl);
+        setQueryModel(sf.defaultModelHint);
+        setBatchModel(sf.defaultModelHint);
       }
     }
   }, [onboardingOpen, providers, presets, settings]);
