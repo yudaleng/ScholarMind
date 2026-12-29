@@ -1,0 +1,167 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import App from "@/App";
+import "@/i18n";
+import { api } from "@/lib/tauri";
+import { useAppStore } from "@/stores/useAppStore";
+import type { BootstrapState } from "@/types/ipc";
+
+const mockBootstrap: BootstrapState = {
+  appVersion: "0.1.0",
+  settings: {
+    queryGenerationSlot: {
+      providerId: "prov-1",
+      modelId: "Qwen/Qwen2.5-7B-Instruct",
+    },
+    batchAnalysisSlot: {
+      providerId: "prov-1",
+      modelId: "deepseek-ai/DeepSeek-V3.2",
+    },
+    pubmedEmail: "scholar@example.edu",
+    pubmedTool: "ScholarMind",
+    hasNcbiApiKey: true,
+    hasEasyscholarKey: false,
+    defaultConcurrency: 2,
+    defaultTimeoutSecs: 90,
+    defaultDownloadLimit: 20,
+    disableThinkingForReasoningModels: true,
+    theme: "system",
+    language: "zh-CN",
+    onboardingCompleted: true,
+  },
+  secretBackend: {
+    activeBackend: "os_keychain",
+    preferredBackend: "auto",
+    osKeychainAvailable: true,
+    fallbackReason: null,
+    vaultMode: "machine_derived",
+    vaultLocked: false,
+    vaultFileExists: false,
+  },
+  presets: [
+    {
+      id: "siliconflow",
+      name: "硅基流动 (SiliconFlow)",
+      defaultBaseUrl: "https://api.siliconflow.cn/v1",
+      requiresApiKey: true,
+      supportsModelsApi: true,
+      docsUrl: "https://cloud.siliconflow.cn/account/ak",
+      description: "国内高速直连",
+      defaultModelHint: "Qwen/Qwen2.5-7B-Instruct",
+    },
+  ],
+  providers: [
+    {
+      id: "prov-1",
+      preset: "siliconflow",
+      name: "硅基流动",
+      baseUrl: "https://api.siliconflow.cn/v1",
+      supportsModelsApi: true,
+      enabledModels: [
+        "Qwen/Qwen2.5-7B-Instruct",
+        "deepseek-ai/DeepSeek-V3.2",
+      ],
+      manualModels: [],
+      modelPricing: {},
+      isEnabled: true,
+      sortOrder: 0,
+      hasApiKey: true,
+      requiresApiKey: true,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ],
+  templates: [
+    {
+      id: "tpl-1",
+      slug: "general-abstract-reading",
+      name: "通用科研摘要精读",
+      version: 1,
+      isBuiltin: true,
+      description: "通用精读模板",
+      outputLanguage: "zh-CN",
+      fields: [
+        {
+          key: "background_problem",
+          label: "研究背景与问题",
+          description: "背景描述",
+          dataType: "text",
+          required: true,
+        },
+      ],
+      customInstructions: null,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ],
+  counts: {
+    papers: 0,
+    projects: 0,
+    templates: 1,
+    providers: 1,
+  },
+};
+
+describe("ScholarMind App M1 workbench", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    useAppStore.setState({
+      loading: true,
+      initialized: false,
+      initError: null,
+      activeSection: "workspace",
+      activeSettingsTab: "providers",
+      onboardingOpen: false,
+    });
+    vi.spyOn(api, "getBootstrapState").mockResolvedValue(mockBootstrap);
+  });
+
+  it("renders workspace readiness, dual model chips, templates, and settings navigation", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("环境就绪检查")).toBeInTheDocument();
+    });
+
+    // Dual model slots visible in sidebar chips
+    expect(screen.getByText("Qwen/Qwen2.5-7B-Instruct")).toBeInTheDocument();
+    expect(screen.getByText("deepseek-ai/DeepSeek-V3.2")).toBeInTheDocument();
+
+    // Navigate to Template Center
+    await user.click(screen.getByRole("button", { name: "模板中心" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: "通用科研摘要精读" }),
+      ).toBeInTheDocument();
+      expect(screen.getByText("background_problem")).toBeInTheDocument();
+    });
+
+    // Navigate to Settings
+    await user.click(screen.getByRole("button", { name: /设置/ }));
+    await waitFor(() => {
+      expect(screen.getByText("已配置接入商")).toBeInTheDocument();
+      expect(screen.getAllByText("硅基流动").length).toBeGreaterThan(0);
+    });
+  });
+
+  it("opens onboarding wizard automatically on first launch when onboardingCompleted is false", async () => {
+    vi.spyOn(api, "getBootstrapState").mockResolvedValue({
+      ...mockBootstrap,
+      settings: {
+        ...mockBootstrap.settings,
+        onboardingCompleted: false,
+      },
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("欢迎使用 ScholarMind 桌面工作台"),
+      ).toBeInTheDocument();
+    });
+  });
+});

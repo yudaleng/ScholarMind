@@ -1,0 +1,129 @@
+import * as React from "react";
+
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { useToast } from "@/components/ui/toast";
+import { extractErrorMessage } from "@/lib/utils";
+import { useAppStore } from "@/stores/useAppStore";
+
+export function BatchDefaultsTab() {
+  const { settings, updateSettings } = useAppStore();
+  const { pushToast } = useToast();
+
+  const [concurrency, setConcurrency] = React.useState(
+    String(settings.defaultConcurrency),
+  );
+  const [timeoutSecs, setTimeoutSecs] = React.useState(
+    String(settings.defaultTimeoutSecs),
+  );
+  const [downloadLimit, setDownloadLimit] = React.useState(
+    String(settings.defaultDownloadLimit),
+  );
+  const [saving, setSaving] = React.useState(false);
+
+  React.useEffect(() => {
+    setConcurrency(String(settings.defaultConcurrency));
+    setTimeoutSecs(String(settings.defaultTimeoutSecs));
+    setDownloadLimit(String(settings.defaultDownloadLimit));
+  }, [settings]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await updateSettings({
+        defaultConcurrency: Math.min(10, Math.max(1, Number(concurrency) || 2)),
+        defaultTimeoutSecs: Math.min(600, Math.max(15, Number(timeoutSecs) || 90)),
+        defaultDownloadLimit: Math.min(
+          5000,
+          Math.max(1, Number(downloadLimit) || 20),
+        ),
+      });
+      pushToast({
+        title: "批量默认参数已保存",
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "保存失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
+      <Card>
+        <CardHeader>
+          <CardTitle>批量调度与检索默认参数</CardTitle>
+          <CardDescription>
+            新建项目时的初始默认值；运行前均可在项目内按需覆盖调整。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 gap-5 sm:grid-cols-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="default-concurrency">默认分析并发数 (1–10)</Label>
+            <Input
+              id="default-concurrency"
+              type="number"
+              min={1}
+              max={10}
+              value={concurrency}
+              onChange={(e) => setConcurrency(e.target.value)}
+            />
+            <p className="text-[11px] text-[var(--text-muted)]">
+              推荐 2–3，避免免费或低配额模型频繁触发 429 限流。
+            </p>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="default-timeout">单篇请求超时（秒）</Label>
+            <Input
+              id="default-timeout"
+              type="number"
+              min={15}
+              max={600}
+              value={timeoutSecs}
+              onChange={(e) => setTimeoutSecs(e.target.value)}
+            />
+            <p className="text-[11px] text-[var(--text-muted)]">
+              默认 90 秒；超时未回包将标记为「结果未知」防重复计费。
+            </p>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="default-limit">PubMed 默认下载上限</Label>
+            <Input
+              id="default-limit"
+              type="number"
+              min={1}
+              max={5000}
+              value={downloadLimit}
+              onChange={(e) => setDownloadLimit(e.target.value)}
+            />
+            <p className="text-[11px] text-[var(--text-muted)]">
+              默认 20 篇，兼顾试跑速度与配额可控。
+            </p>
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="flex justify-end">
+        <Button type="submit" disabled={saving}>
+          {saving ? "保存中…" : "保存默认参数"}
+        </Button>
+      </div>
+    </form>
+  );
+}
