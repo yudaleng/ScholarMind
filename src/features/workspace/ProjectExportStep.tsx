@@ -95,6 +95,44 @@ export function ProjectExportStep() {
     [project?.selectedMetrics, metricCatalog, boundTemplate],
   );
 
+  const templateKey = boundTemplate?.id ?? "__no_template__";
+
+  const computeEffectiveColumns = React.useCallback(
+    (
+      opts: ReturnType<typeof buildExportColumnOptions>,
+      tplKey: string,
+    ): string[] => {
+      const validSet = new Set(opts.map((o) => o.key));
+      const saved = loadExportPrefs();
+      if (!saved) {
+        return opts.filter((o) => o.defaultChecked).map((o) => o.key);
+      }
+
+      // P2-6: Filter stored common columns against current valid options, and isolate `ai:*` columns per template
+      const storedCommon = (saved.selectedColumns ?? []).filter(
+        (k) => validSet.has(k) && !k.startsWith("ai:"),
+      );
+      const baseCommon =
+        storedCommon.length > 0
+          ? storedCommon
+          : opts
+              .filter((o) => o.defaultChecked && !o.key.startsWith("ai:"))
+              .map((o) => o.key);
+
+      const templateAiOptions = opts.filter((o) => o.key.startsWith("ai:"));
+      const savedTplAi = saved.selectedAiByTemplate?.[tplKey];
+      const baseAi =
+        savedTplAi !== undefined
+          ? savedTplAi.filter((k) => validSet.has(k))
+          : templateAiOptions
+              .filter((o) => o.defaultChecked)
+              .map((o) => o.key);
+
+      return Array.from(new Set([...baseCommon, ...baseAi]));
+    },
+    [],
+  );
+
   // Restore saved format & columns preference from localStorage
   const [format, setFormat] = React.useState<ExportFormat>(
     () => loadExportPrefs()?.format ?? "xlsx",
@@ -102,11 +140,9 @@ export function ProjectExportStep() {
   const [scope, setScope] = React.useState<ExportScope>(() =>
     selectedPaperIds.length > 0 ? "selected" : "all",
   );
-  const [selectedColumns, setSelectedColumns] = React.useState<string[]>(() => {
-    const saved = loadExportPrefs()?.selectedColumns;
-    if (saved && saved.length > 0) return saved;
-    return columnOptions.filter((o) => o.defaultChecked).map((o) => o.key);
-  });
+  const [selectedColumns, setSelectedColumns] = React.useState<string[]>(() =>
+    computeEffectiveColumns(columnOptions, templateKey),
+  );
 
   const [metricsExpanded, setMetricsExpanded] = React.useState(false);
   const [metricSearch, setMetricSearch] = React.useState("");
@@ -117,28 +153,43 @@ export function ProjectExportStep() {
   const [refreshingMetrics, setRefreshingMetrics] = React.useState(false);
   const [exportingBundle, setExportingBundle] = React.useState(false);
 
-  // Ensure any newly available template fields are merged if no saved prefs existed
-  const initializedColsRef = React.useRef(false);
+  // Re-sync selected columns cleanly when switching projects/templates or when catalog finishes loading (P2-6)
+  const optionsSignature = React.useMemo(
+    () => `${templateKey}:${columnOptions.map((c) => c.key).join(",")}`,
+    [templateKey, columnOptions],
+  );
+  const prevSigRef = React.useRef(optionsSignature);
   React.useEffect(() => {
-    if (initializedColsRef.current) return;
-    if (columnOptions.length === 0) return;
-    initializedColsRef.current = true;
-    const saved = loadExportPrefs()?.selectedColumns;
-    if (!saved || saved.length === 0) {
-      setSelectedColumns(
-        columnOptions.filter((o) => o.defaultChecked).map((o) => o.key),
-      );
-    }
-  }, [columnOptions]);
+    if (prevSigRef.current === optionsSignature) return;
+    prevSigRef.current = optionsSignature;
+    setSelectedColumns(computeEffectiveColumns(columnOptions, templateKey));
+  }, [optionsSignature, columnOptions, templateKey, computeEffectiveColumns]);
+
+  const persistPrefs = React.useCallback(
+    (nextFormat: ExportFormat, nextCols: string[]) => {
+      const prev = loadExportPrefs() ?? {};
+      const nextCommon = nextCols.filter((k) => !k.startsWith("ai:"));
+      const nextAi = nextCols.filter((k) => k.startsWith("ai:"));
+      saveExportPrefs({
+        format: nextFormat,
+        selectedColumns: nextCommon,
+        selectedAiByTemplate: {
+          ...(prev.selectedAiByTemplate ?? {}),
+          [templateKey]: nextAi,
+        },
+      });
+    },
+    [templateKey],
+  );
 
   const handleSelectFormat = (next: ExportFormat) => {
     setFormat(next);
-    saveExportPrefs({ format: next, selectedColumns });
+    persistPrefs(next, selectedColumns);
   };
 
   const updateSelectedColumns = (next: string[]) => {
     setSelectedColumns(next);
-    saveExportPrefs({ format, selectedColumns: next });
+    persistPrefs(format, next);
   };
 
   const toggleColumn = (key: string) => {

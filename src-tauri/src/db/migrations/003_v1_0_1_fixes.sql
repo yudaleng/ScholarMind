@@ -71,6 +71,22 @@ CREATE INDEX IF NOT EXISTS idx_analysis_project_status
     ON analysis_results (project_id, status)
     WHERE deleted_at IS NULL;
 
+-- P1-8: Unbind legacy cross-project `project_papers` rows that mistakenly reused a foreign `manual_only` row in v1.0.0.
+UPDATE project_papers
+SET active_analysis_id = NULL,
+    reused_from_cache = 0
+WHERE active_analysis_id IN (
+    SELECT id FROM analysis_results WHERE status = 'manual_only'
+)
+  AND (
+    reused_from_cache = 1
+    OR project_id != (
+        SELECT COALESCE(ar.project_id, '')
+        FROM analysis_results ar
+        WHERE ar.id = project_papers.active_analysis_id
+    )
+  );
+
 UPDATE projects
 SET status = 'idle',
     pause_reason = NULL

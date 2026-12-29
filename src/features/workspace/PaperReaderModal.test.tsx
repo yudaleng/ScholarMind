@@ -344,4 +344,99 @@ describe("PaperReaderModal", () => {
       screen.getByRole("switch", { name: "打标后自动翻下一篇" }),
     ).toBeInTheDocument();
   });
+
+  it("renders EasyScholar metrics when journalMetrics is keyed by paperId (P1-1) and sends empty string when clearing manual translations (P1-6)", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({
+      metricCatalog: [
+        {
+          key: "sciif",
+          label: "SCI 影响因子",
+          category: "international",
+          categoryLabel: "国际标准",
+          recommended: true,
+        },
+        {
+          key: "sciUp",
+          label: "中科院升级版大类",
+          category: "china",
+          categoryLabel: "中国标准",
+          recommended: true,
+        },
+      ],
+    });
+    useProjectStore.setState({
+      journalMetrics: {
+        "p-1": {
+          journalNorm: "nature",
+          journalRaw: "Nature",
+          issn: "0028-0836",
+          eissn: null,
+          publisher: "Nature Portfolio",
+          subjectArea: null,
+          metrics: { sciif: "50.5", sciUp: "1区" },
+          fetchedAt: 1,
+          expiresAt: 9999999999,
+          isExpired: false,
+        },
+      },
+    });
+    const saveEditsSpy = vi
+      .spyOn(api, "savePaperAnalysisEdits")
+      .mockResolvedValue({
+        ...analysesMap["p-1"]!,
+        editedTitleZh: null,
+        editedAbstractZh: null,
+      });
+
+    render(
+      <ToastProvider>
+        <PaperReaderModal
+          open
+          onOpenChange={vi.fn()}
+          displayedPapers={[rows[0]!]}
+        />
+      </ToastProvider>,
+    );
+
+    // P2-2: Counter reflects displayedPapers subset (1 / 1)
+    expect(screen.getByText("第 1 / 1 篇")).toBeInTheDocument();
+
+    // P1-1: EasyScholar metrics card rendered via paperId key
+    expect(screen.getByText("期刊学术指标（EasyScholar）")).toBeInTheDocument();
+    expect(screen.getByText("50.5")).toBeInTheDocument();
+    expect(screen.getByText("1区")).toBeInTheDocument();
+
+    // P1-6: Clearing title translation sends "" (NOT null)
+    await user.click(screen.getByRole("button", { name: "编辑中文标题" }));
+    const titleInput = screen.getByPlaceholderText("输入中文标题译文…");
+    await user.clear(titleInput);
+    await user.click(screen.getByRole("button", { name: /保存译文/ }));
+
+    await waitFor(() => {
+      expect(saveEditsSpy).toHaveBeenCalledWith(
+        "proj-1",
+        "p-1",
+        undefined,
+        "",
+        undefined,
+      );
+    });
+
+    // P1-6: Clearing abstract translation sends "" (NOT null)
+    await user.click(screen.getByRole("button", { name: /编辑译文/ }));
+    const absInput = screen.getByPlaceholderText("输入或修订中文摘要译文…");
+    await user.clear(absInput);
+    await user.click(screen.getByRole("button", { name: /保存中文摘要/ }));
+
+    await waitFor(() => {
+      expect(saveEditsSpy).toHaveBeenLastCalledWith(
+        "proj-1",
+        "p-1",
+        undefined,
+        undefined,
+        "",
+      );
+    });
+  });
 });

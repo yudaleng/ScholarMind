@@ -283,6 +283,8 @@ export function saveTableVisibleColumns(
 export interface StoredExportPrefs {
   format?: ExportFormat;
   selectedColumns?: string[];
+  /** P2-6: Per-template remembered `ai:*` columns so switching templates never hides new fields */
+  selectedAiByTemplate?: Record<string, string[]>;
 }
 
 export function loadExportPrefs(): StoredExportPrefs | null {

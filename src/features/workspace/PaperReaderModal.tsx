@@ -31,11 +31,13 @@ import { api } from "@/lib/tauri";
 import { cn, extractErrorMessage } from "@/lib/utils";
 import { useAppStore } from "@/stores/useAppStore";
 import { useProjectStore } from "@/stores/useProjectStore";
-import type { ScreeningStatus } from "@/types/ipc";
+import type { ReviewPaperRowDto, ScreeningStatus } from "@/types/ipc";
 
 interface PaperReaderModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** P2-2: Filtered & sorted rows from PaperReviewTable so prev/next & counter stay 100% synced */
+  displayedPapers?: ReviewPaperRowDto[];
 }
 
 type AbstractViewMode = "bilingual" | "original" | "zh";
@@ -52,6 +54,7 @@ function normalizeJournalKey(raw: string): string {
 export function PaperReaderModal({
   open,
   onOpenChange,
+  displayedPapers,
 }: PaperReaderModalProps) {
   const { settings, metricCatalog } = useAppStore();
   const {
@@ -92,13 +95,16 @@ export function PaperReaderModal({
   const [showExtra, setShowExtra] = React.useState(false);
   const [showRawAi, setShowRawAi] = React.useState(false);
 
-  // Personal note with auto-save before switching paper or closing modal (L4)
+  const activeList = displayedPapers ?? papers;
+
+  // Personal note with auto-save before switching paper or closing modal (L4 + P2-2 dedup lock)
   const [noteDraft, setNoteDraft] = React.useState("");
   const [savingNote, setSavingNote] = React.useState(false);
   const noteDraftRef = React.useRef("");
   const savedNoteRef = React.useRef("");
   const currentPaperIdRef = React.useRef<string | null>(null);
   const currentStatusRef = React.useRef<ScreeningStatus>("unreviewed");
+  const flushingPromiseRef = React.useRef<Promise<void> | null>(null);
 
   const [rerunning, setRerunning] = React.useState(false);
 
@@ -135,43 +141,52 @@ export function PaperReaderModal({
   }, [selectedPaperDetail?.screeningStatus, selectedPaperDetail?.paperId]);
 
   const flushDirtyNote = React.useCallback(async () => {
+    if (flushingPromiseRef.current) {
+      await flushingPromiseRef.current;
+      return;
+    }
     const pid = currentPaperIdRef.current;
     if (!pid) return;
     if (noteDraftRef.current === savedNoteRef.current) return;
     const textToSave = noteDraftRef.current;
     const statusToKeep = currentStatusRef.current;
-    setSavingNote(true);
-    try {
-      await updateScreening([pid], statusToKeep, textToSave);
-      savedNoteRef.current = textToSave;
-    } catch (err) {
-      pushToast({
-        title: "自动保存备注失败",
-        description: extractErrorMessage(err),
-        variant: "error",
-      });
-    } finally {
-      setSavingNote(false);
-    }
+    const promise = (async () => {
+      setSavingNote(true);
+      try {
+        await updateScreening([pid], statusToKeep, textToSave);
+        savedNoteRef.current = textToSave;
+      } catch (err) {
+        pushToast({
+          title: "自动保存备注失败",
+          description: extractErrorMessage(err),
+          variant: "error",
+        });
+      } finally {
+        setSavingNote(false);
+        flushingPromiseRef.current = null;
+      }
+    })();
+    flushingPromiseRef.current = promise;
+    await promise;
   }, [pushToast, updateScreening]);
 
   const currentIdx = React.useMemo(
-    () => papers.findIndex((p) => p.paperId === selectedPaperId),
-    [papers, selectedPaperId],
+    () => activeList.findIndex((p) => p.paperId === selectedPaperId),
+    [activeList, selectedPaperId],
   );
   const hasPrev = currentIdx > 0;
-  const hasNext = currentIdx >= 0 && currentIdx < papers.length - 1;
+  const hasNext = currentIdx >= 0 && currentIdx < activeList.length - 1;
 
   const navigateToIndex = React.useCallback(
     async (targetIdx: number) => {
-      if (targetIdx < 0 || targetIdx >= papers.length) return;
+      if (targetIdx < 0 || targetIdx >= activeList.length) return;
       await flushDirtyNote();
-      const target = papers[targetIdx];
+      const target = activeList[targetIdx];
       if (target) {
         await selectPaper(target.paperId);
       }
     },
-    [flushDirtyNote, papers, selectPaper],
+    [activeList, flushDirtyNote, selectPaper],
   );
 
   const handleClose = React.useCallback(async () => {
@@ -184,16 +199,28 @@ export function PaperReaderModal({
       if (!selectedPaperId) return;
       const idxBefore = currentIdx;
       const nextPaperId =
-        autoAdvanceOnScreen && idxBefore >= 0 && idxBefore < papers.length - 1
-          ? papers[idxBefore + 1]?.paperId
+        autoAdvanceOnScreen &&
+        idxBefore >= 0 &&
+        idxBefore < activeList.length - 1
+          ? activeList[idxBefore + 1]?.paperId
           : null;
       try {
         await updateScreening([selectedPaperId], status, noteDraftRef.current);
         savedNoteRef.current = noteDraftRef.current;
+        const remainingStorePapers = useProjectStore.getState().papers;
+        // P2-2: Auto-close modal cleanly if active screening filter now has 0 remaining papers
+        if (remainingStorePapers.length === 0) {
+          onOpenChange(false);
+          pushToast({
+            title: "当前筛选条件下的文献已全部筛完",
+            variant: "success",
+          });
+          return;
+        }
         if (autoAdvanceOnScreen && nextPaperId) {
-          const stillInList = useProjectStore
-            .getState()
-            .papers.some((p) => p.paperId === nextPaperId);
+          const stillInList = remainingStorePapers.some(
+            (p) => p.paperId === nextPaperId,
+          );
           if (stillInList) {
             await selectPaper(nextPaperId);
           }
@@ -207,9 +234,10 @@ export function PaperReaderModal({
       }
     },
     [
+      activeList,
       autoAdvanceOnScreen,
       currentIdx,
-      papers,
+      onOpenChange,
       pushToast,
       selectPaper,
       selectedPaperId,
@@ -272,9 +300,13 @@ export function PaperReaderModal({
   const detail = selectedPaperDetail;
   const analysis = selectedPaperAnalysis;
 
-  // Lookup cached EasyScholar metrics for this paper's journal
+  // P1-1: Backend `get_project_journal_metrics` returns a map keyed by `paperId`;
+  // look up `journalMetrics[detail.paperId]` first, then fall back to journal name keys.
   const matchedJournalMetrics = React.useMemo(() => {
     if (!detail) return null;
+    if (journalMetrics[detail.paperId]) {
+      return journalMetrics[detail.paperId];
+    }
     const candidates = [detail.journalFull, detail.journalAbbr].filter(
       (s): s is string => Boolean(s && s.trim()),
     );
@@ -356,10 +388,11 @@ export function PaperReaderModal({
     if (!detail) return;
     setSavingEdit(true);
     try {
+      // P1-6: Pass empty string `""` (NOT null) when cleared so backend removes manual override
       await savePaperEdits(
         detail.paperId,
         undefined,
-        titleZhDraft.trim() || null,
+        titleZhDraft.trim(),
         undefined,
       );
       setEditingTitleZh(false);
@@ -379,11 +412,12 @@ export function PaperReaderModal({
     if (!detail) return;
     setSavingEdit(true);
     try {
+      // P1-6: Pass empty string `""` (NOT null) when cleared so backend removes manual override
       await savePaperEdits(
         detail.paperId,
         undefined,
         undefined,
-        abstractZhDraft.trim() || null,
+        abstractZhDraft.trim(),
       );
       setEditingAbstractZh(false);
       pushToast({ title: "中文摘要译文已保存", variant: "success" });
@@ -497,7 +531,7 @@ export function PaperReaderModal({
               上一篇
             </Button>
             <span className="px-2 font-mono-code text-xs text-[var(--text-secondary)]">
-              第 {currentIdx >= 0 ? currentIdx + 1 : 0} / {papers.length} 篇
+              第 {currentIdx >= 0 ? currentIdx + 1 : 0} / {activeList.length} 篇
             </span>
             <Button
               type="button"

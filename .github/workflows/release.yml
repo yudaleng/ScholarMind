@@ -35,6 +35,14 @@ jobs:
         run: |
           set -euo pipefail
           CONF_VERSION="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+          PKG_VERSION="$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')"
+          CARGO_VERSION="$(python3 -c 'import re; m = re.search(r"^version\s*=\s*\"([^\"]+)\"", open("src-tauri/Cargo.toml").read(), re.M); assert m; print(m.group(1))')"
+
+          if [[ "$CONF_VERSION" != "$PKG_VERSION" || "$CONF_VERSION" != "$CARGO_VERSION" ]]; then
+            echo "Error: Version mismatch across manifests (tauri.conf.json=$CONF_VERSION, package.json=$PKG_VERSION, Cargo.toml=$CARGO_VERSION)." >&2
+            exit 1
+          fi
+
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             INPUT_TAG="${{ inputs.tag }}"
             if [[ -n "$INPUT_TAG" ]]; then
@@ -93,6 +101,7 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.target }}
           workspaces: src-tauri -> target
 
       - name: Install frontend dependencies
@@ -126,12 +135,23 @@ jobs:
           OUT_DIR="dist-release"
           mkdir -p "$OUT_DIR"
           DMG_PATH="${OUT_DIR}/ScholarMind_${VERSION}_${DMG_SUFFIX}.dmg"
-          hdiutil create \
-            -volname "ScholarMind" \
-            -srcfolder "$STAGE_DIR" \
-            -ov \
-            -format UDZO \
-            "$DMG_PATH"
+          for attempt in 1 2 3; do
+            rm -f "$DMG_PATH"
+            if hdiutil create \
+              -volname "ScholarMind" \
+              -srcfolder "$STAGE_DIR" \
+              -ov \
+              -format UDZO \
+              "$DMG_PATH"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "Error: hdiutil create failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "hdiutil create attempt $attempt failed (likely Resource busy), retrying in 5s..." >&2
+            sleep 5
+          done
 
           ls -lh "$DMG_PATH"
 
@@ -164,6 +184,7 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.target }}
           workspaces: src-tauri -> target
 
       - name: Install frontend dependencies

@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 struct Migration {
     version: i64,
@@ -52,6 +52,18 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {
             let res = (|| -> AppResult<()> {
                 let tx = conn.transaction()?;
                 tx.execute_batch(migration.sql)?;
+                // P2-8: Verify foreign key integrity before committing any table-rebuild migration
+                if migration.disable_foreign_keys {
+                    let mut fk_stmt = tx.prepare("PRAGMA foreign_key_check;")?;
+                    let violation_count = fk_stmt.query_map([], |_| Ok(()))?.count();
+                    drop(fk_stmt);
+                    if violation_count > 0 {
+                        return Err(AppError::Database(format!(
+                            "Migration v{} ({}) failed foreign_key_check with {} violations",
+                            migration.version, migration.name, violation_count
+                        )));
+                    }
+                }
                 tx.pragma_update(None, "user_version", migration.version)?;
                 tx.commit()?;
                 Ok(())

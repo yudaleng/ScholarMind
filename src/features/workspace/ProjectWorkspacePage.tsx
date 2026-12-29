@@ -45,17 +45,25 @@ import { api } from "@/lib/tauri";
 import { cn, extractErrorMessage } from "@/lib/utils";
 import { useAppStore } from "@/stores/useAppStore";
 import { type ProjectStep, useProjectStore } from "@/stores/useProjectStore";
+import type { ReviewPaperRowDto } from "@/types/ipc";
 
 const STEPS: Array<{
   id: ProjectStep;
   num: number;
   label: string;
+  shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: "ingest", num: 1, label: "文献采集", icon: FileUp },
-  { id: "analyze", num: 2, label: "分析配置与进度", icon: Sparkles },
-  { id: "review", num: 3, label: "论文表格", icon: Table2 },
-  { id: "export", num: 4, label: "导出与分享", icon: Download },
+  { id: "ingest", num: 1, label: "文献采集", shortLabel: "采集", icon: FileUp },
+  {
+    id: "analyze",
+    num: 2,
+    label: "分析配置与进度",
+    shortLabel: "分析",
+    icon: Sparkles,
+  },
+  { id: "review", num: 3, label: "论文表格", shortLabel: "表格", icon: Table2 },
+  { id: "export", num: 4, label: "导出与分享", shortLabel: "导出", icon: Download },
 ];
 
 export function ProjectWorkspacePage() {
@@ -76,8 +84,11 @@ export function ProjectWorkspacePage() {
   const project = projectDetail?.project ?? null;
   const quality = projectDetail?.quality ?? null;
 
-  // PaperReaderModal open state
+  // PaperReaderModal open state + synced displayed papers list (P2-2)
   const [readerOpen, setReaderOpen] = React.useState(false);
+  const [displayedPapers, setDisplayedPapers] = React.useState<
+    ReviewPaperRowDto[] | undefined
+  >(undefined);
 
   // Compact Step-3 batch progress strip dismissal (re-opens on new run)
   const [stripDismissedForStatus, setStripDismissedForStatus] =
@@ -241,7 +252,7 @@ export function ProjectWorkspacePage() {
             type="button"
             onClick={() => setQualityOpen((v) => !v)}
             className={cn(
-              "hidden shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors sm:inline-flex cursor-pointer",
+              "hidden shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors lg:inline-flex cursor-pointer",
               grade.variant === "success"
                 ? "border-[var(--status-success)]/35 bg-[var(--status-success-bg)] text-[var(--status-success)]"
                 : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]",
@@ -253,7 +264,7 @@ export function ProjectWorkspacePage() {
           </button>
         </div>
 
-        {/* Center: 4-Step Flow Stepper */}
+        {/* Center: 4-Step Flow Stepper (P2-1: fits cleanly at 920px minimum window width) */}
         <nav
           aria-label="项目四步流程"
           className="flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/50 p-0.5"
@@ -271,7 +282,7 @@ export function ProjectWorkspacePage() {
                 type="button"
                 onClick={() => setProjectStep(step.id)}
                 className={cn(
-                  "relative inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                  "relative inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer xl:px-2.5",
                   active
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs ring-1 ring-[var(--border-default)]"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
@@ -285,8 +296,11 @@ export function ProjectWorkspacePage() {
                       : "text-[var(--text-muted)]",
                   )}
                 />
-                <span className="hidden md:inline">
+                <span className="hidden xl:inline">
                   {step.num}. {step.label}
+                </span>
+                <span className="hidden md:inline xl:hidden">
+                  {step.num}. {step.shortLabel}
                 </span>
                 <span className="md:hidden">{step.num}</span>
                 {showDot && (
@@ -368,7 +382,17 @@ export function ProjectWorkspacePage() {
                 variant="outline"
                 size="sm"
                 className="h-6 px-2 text-[11px]"
-                onClick={() => void api.pauseBatchAnalysis(project.id)}
+                onClick={async () => {
+                  try {
+                    await api.pauseBatchAnalysis(project.id);
+                  } catch (err) {
+                    pushToast({
+                      title: "暂停批量分析失败",
+                      description: extractErrorMessage(err),
+                      variant: "error",
+                    });
+                  }
+                }}
               >
                 <Pause className="h-3 w-3" />
                 暂停
@@ -379,7 +403,18 @@ export function ProjectWorkspacePage() {
                 type="button"
                 size="sm"
                 className="h-6 px-2 text-[11px]"
-                onClick={() => void api.resumeBatchAnalysis(project.id)}
+                onClick={async () => {
+                  try {
+                    await api.resumeBatchAnalysis(project.id);
+                    pushToast({ title: "已恢复批量 AI 分析", variant: "success" });
+                  } catch (err) {
+                    pushToast({
+                      title: "恢复批量分析失败",
+                      description: extractErrorMessage(err),
+                      variant: "error",
+                    });
+                  }
+                }}
               >
                 <Play className="h-3 w-3" />
                 继续
@@ -416,12 +451,17 @@ export function ProjectWorkspacePage() {
           onOpenReader={handleOpenReader}
           onGoToExport={() => setProjectStep("export")}
           onGoToIngest={() => setProjectStep("ingest")}
+          onDisplayedPapersChange={setDisplayedPapers}
         />
       )}
       {activeProjectStep === "export" && <ProjectExportStep />}
 
       {/* ── Centered 88vw×86vh Two-Column Paper Detail Modal ── */}
-      <PaperReaderModal open={readerOpen} onOpenChange={setReaderOpen} />
+      <PaperReaderModal
+        open={readerOpen}
+        onOpenChange={setReaderOpen}
+        displayedPapers={displayedPapers}
+      />
 
       {/* ── Quality Audit Capsule Popover (Portal) ── */}
       <PopoverPortal

@@ -601,6 +601,11 @@ function ProviderEditor({
                 <Switch checked={isEnabled} onCheckedChange={setIsEnabled} />
                 启用该接入商
               </label>
+              {hasUnsavedChanges && (
+                <Badge variant="warning" className="text-[10px]">
+                  有未保存更改，请点击「保存配置」生效
+                </Badge>
+              )}
             </div>
           </form>
         </CardContent>

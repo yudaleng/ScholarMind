@@ -270,6 +270,7 @@ pub fn save_paper_analysis_edits(
 
             if is_shared_or_foreign {
                 // Copy-on-Write clone for current project!
+                // P1-7: Never duplicate source project's token/cost accounting onto the target project's CoW clone.
                 let cloned_aid = new_id();
                 tx.execute(
                     r#"
@@ -281,7 +282,7 @@ pub fn save_paper_analysis_edits(
                         prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency,
                         error_code, error_message, created_at, updated_at, deleted_at
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23, NULL)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, 0.0, NULL, ?17, ?18, ?19, ?19, NULL)
                     "#,
                     params![
                         cloned_aid,
@@ -300,10 +301,6 @@ pub fn save_paper_analysis_edits(
                         src.11,
                         final_edited_title_zh,
                         final_edited_abstract_zh,
-                        src.14,
-                        src.15,
-                        src.16,
-                        src.17,
                         src.18,
                         src.19,
                         now,
@@ -1407,7 +1404,14 @@ mod tests {
             Some("项目A机密标题译文")
         );
 
-        // 4. Partial CoW save in Project B (only editing title_zh) MUST NOT inherit Project A's edited_json!
+        // Seed non-zero source cost on Project A to verify P1-7 CoW clone never duplicates cost to Project B
+        conn.execute(
+            "UPDATE analysis_results SET prompt_tokens = 800, completion_tokens = 200, estimated_cost_usd = 0.05, cost_currency = 'USD' WHERE id = ?1",
+            params![aid_a],
+        )
+        .unwrap();
+
+        // 4. Partial CoW save in Project B (only editing title_zh) MUST NOT inherit Project A's edited_json or cost!
         let partial_b = save_paper_analysis_edits(
             &mut conn,
             &proj_b.id,
@@ -1421,5 +1425,14 @@ mod tests {
         assert!(partial_b.edited_json.is_none());
         assert!(partial_b.edited_abstract_zh.is_none());
         assert_eq!(partial_b.edited_title_zh.as_deref(), Some("项目B专属标题"));
+        assert_eq!(partial_b.prompt_tokens, 0);
+        assert_eq!(partial_b.completion_tokens, 0);
+        assert_eq!(partial_b.estimated_cost_usd, 0.0);
+        assert!(partial_b.cost_currency.is_none());
+
+        let cost_a = crate::db::repo::compute_project_cost_by_currency(&conn, &proj_a.id).unwrap();
+        let cost_b = crate::db::repo::compute_project_cost_by_currency(&conn, &proj_b.id).unwrap();
+        assert!((cost_a.get("USD").copied().unwrap_or(0.0) - 0.05).abs() < 1e-6);
+        assert!(cost_b.is_empty(), "P1-7: target project CoW clone must record zero cost, got {:?}", cost_b);
     }
 }

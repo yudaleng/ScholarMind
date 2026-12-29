@@ -299,8 +299,155 @@ mod tests {
             .unwrap();
         assert_eq!(inc_trans, 1);
 
+        // P2-8: Verify project_papers.active_analysis_id survived DROP/RENAME intact
+        let surviving_aid: Option<String> = conn
+            .query_row(
+                "SELECT active_analysis_id FROM project_papers WHERE id = ?1",
+                rusqlite::params![pp_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(surviving_aid.as_deref(), Some(aid.as_str()));
+
         let settings = repo::load_app_settings(&conn, false, false).unwrap();
         assert!(settings.include_translation_in_analysis);
         assert!(!settings.enable_screening_mode);
+    }
+
+    #[test]
+    fn v2_to_v3_migration_preserves_translations_fk_and_unbinds_dirty_cross_project_manual_only() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+        // Construct a genuine v2 database (001 + 002)
+        conn.execute_batch(include_str!("migrations/001_initial_schema.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("migrations/002_translation_fields.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 2_i64).unwrap();
+        seeds::seed_builtin_templates(&mut conn).unwrap();
+
+        let now = now_ms();
+        let tpl_id: String = conn
+            .query_row(
+                "SELECT id FROM templates WHERE slug = 'general-abstract-reading' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        let paper_ai = new_id();
+        let paper_dirty = new_id();
+        let proj_a = new_id();
+        let proj_b = new_id();
+        let aid_ai = new_id();
+        let aid_manual = new_id();
+        let pp_a_ai = new_id();
+        let pp_a_manual = new_id();
+        let pp_b_dirty = new_id();
+
+        conn.execute(
+            "INSERT INTO papers (id, title_norm, title, created_at, updated_at) VALUES (?1, 'ai paper', 'AI Paper', ?2, ?2)",
+            rusqlite::params![paper_ai, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers (id, title_norm, title, created_at, updated_at) VALUES (?1, 'dirty paper', 'Dirty Paper', ?2, ?2)",
+            rusqlite::params![paper_dirty, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, source_mode, template_id, template_version, created_at, updated_at)
+             VALUES (?1, 'Proj A', 'pubmed_online', ?2, 1, ?3, ?3)",
+            rusqlite::params![proj_a, tpl_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, source_mode, template_id, template_version, created_at, updated_at)
+             VALUES (?1, 'Proj B', 'local_import', ?2, 1, ?3, ?3)",
+            rusqlite::params![proj_b, tpl_id, now],
+        )
+        .unwrap();
+
+        // Real v2 AI succeeded row WITH Chinese translations
+        conn.execute(
+            "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, provider_id, model_id, status, attempts, structured_json, title_zh, abstract_zh, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 'prov-1', 'deepseek-chat', 'succeeded', 1, '{\"core_conclusion\":\"AI v2 conclusion\"}', '中文标题V2', '中文摘要V2', ?5, ?5)",
+            rusqlite::params![aid_ai, paper_ai, proj_a, tpl_id, now],
+        )
+        .unwrap();
+        // Legacy H1 manual-only row mistakenly saved as 'succeeded' in v1.0.0
+        conn.execute(
+            "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, provider_id, model_id, status, attempts, edited_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 'manual', 'manual', 'succeeded', 0, '{\"core_conclusion\":\"A manual\"}', ?5, ?5)",
+            rusqlite::params![aid_manual, paper_dirty, proj_a, tpl_id, now],
+        )
+        .unwrap();
+
+        // Project A binds its own AI row & own manual row
+        conn.execute(
+            "INSERT INTO project_papers (id, project_id, paper_id, active_analysis_id, reused_from_cache, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+            rusqlite::params![pp_a_ai, proj_a, paper_ai, aid_ai, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_papers (id, project_id, paper_id, active_analysis_id, reused_from_cache, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+            rusqlite::params![pp_a_manual, proj_a, paper_dirty, aid_manual, now],
+        )
+        .unwrap();
+        // Project B mistakenly reused Project A's legacy manual row in v1.0.0 (P1-8)
+        conn.execute(
+            "INSERT INTO project_papers (id, project_id, paper_id, active_analysis_id, reused_from_cache, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            rusqlite::params![pp_b_dirty, proj_b, paper_dirty, aid_manual, now],
+        )
+        .unwrap();
+
+        // Run v2 -> v3 migration
+        let final_ver = migrations::run_migrations(&mut conn).unwrap();
+        assert_eq!(final_ver, LATEST_SCHEMA_VERSION);
+
+        // 1. Project A's AI row active_analysis_id and v2 translations are 100% preserved
+        let surviving_ai_aid: Option<String> = conn
+            .query_row(
+                "SELECT active_analysis_id FROM project_papers WHERE id = ?1",
+                rusqlite::params![pp_a_ai],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(surviving_ai_aid.as_deref(), Some(aid_ai.as_str()));
+
+        let (title_zh, abstract_zh): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT title_zh, abstract_zh FROM analysis_results WHERE id = ?1",
+                rusqlite::params![aid_ai],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title_zh.as_deref(), Some("中文标题V2"));
+        assert_eq!(abstract_zh.as_deref(), Some("中文摘要V2"));
+
+        // 2. Project A keeps its own manual_only row
+        let own_manual_aid: Option<String> = conn
+            .query_row(
+                "SELECT active_analysis_id FROM project_papers WHERE id = ?1",
+                rusqlite::params![pp_a_manual],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(own_manual_aid.as_deref(), Some(aid_manual.as_str()));
+
+        // 3. P1-8: Project B's dirty cross-project manual_only link is cleanly unbound!
+        let (dirty_aid, dirty_reused): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT active_analysis_id, reused_from_cache FROM project_papers WHERE id = ?1",
+                rusqlite::params![pp_b_dirty],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(dirty_aid.is_none());
+        assert_eq!(dirty_reused, 0);
     }
 }

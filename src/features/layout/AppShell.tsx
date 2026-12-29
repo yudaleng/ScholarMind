@@ -57,6 +57,7 @@ import { useAppStore } from "@/stores/useAppStore";
 import { useProjectStore } from "@/stores/useProjectStore";
 import type { ModelSlot, ProviderDto } from "@/types/ipc";
 
+// P2-3: Keep global drop whitelist strictly aligned with backend `importers::inspect_file`
 const SUPPORTED_DROP_EXTS = new Set([
   "xls",
   "xlsx",
@@ -64,9 +65,6 @@ const SUPPORTED_DROP_EXTS = new Set([
   "nbib",
   "ris",
   "bib",
-  "medline",
-  "ciw",
-  "enw",
 ]);
 
 function getFileBaseName(filePath: string): string {
@@ -273,10 +271,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         .catch(() =>
           droppedPaths.map((p) => ({
             path: p,
+            fileName: getFileBaseName(p),
+            sizeBytes: 0,
             detectedSourceType: "auto",
+            supported: true,
+            note: null,
           })),
         );
-      const items = inspected.map((f) => ({
+      const validFiles = inspected.filter((f) => f.supported);
+      const skippedCount = inspected.length - validFiles.length;
+      if (validFiles.length === 0) {
+        setDroppedPaths([]);
+        pushToast({
+          title: "拖入的文件均不受支持",
+          description:
+            "请拖入 .xls / .xlsx / .txt / .nbib / .ris / .bib 文献导出文件。",
+          variant: "error",
+        });
+        return;
+      }
+      const items = validFiles.map((f) => ({
         path: f.path,
         sourceType: f.detectedSourceType || "auto",
       }));
@@ -291,7 +305,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       void loadDashboardSummary().catch(() => {});
       pushToast({
         title: `导入完成：新增 ${summary.insertedNew} 篇`,
-        description: `共解析 ${summary.totalParsed} 篇 · 跳过重复 ${summary.deduplicatedMerged} 篇`,
+        description: `共解析 ${summary.totalParsed} 篇 · 跳过重复 ${summary.deduplicatedMerged} 篇${skippedCount > 0 ? ` · 已跳过 ${skippedCount} 个不支持文件` : ""}`,
         variant: "success",
       });
     } catch (err) {

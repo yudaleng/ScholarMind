@@ -108,6 +108,15 @@ export function PopoverPortal({
       ) {
         return;
       }
+      // P1-3: Allow interacting with nested Radix Select/Menu portals rendered into document.body
+      if (
+        target instanceof Element &&
+        target.closest(
+          '[data-radix-popper-content-wrapper], [role="listbox"], [role="option"]',
+        )
+      ) {
+        return;
+      }
       onOpenChange(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {

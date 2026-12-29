@@ -328,4 +328,68 @@ describe("PaperReviewTable", () => {
       expect(useProjectStore.getState().selectedPaperId).toBe("p-2");
     });
   });
+
+  it("renders 复用·零耗费 badge when backend sends analysisStatus === 'reused_cache' (P1-2) and sets horizontal scroll minWidth (P1-5)", async () => {
+    const origClientHeight = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientHeight",
+    );
+    const origClientWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientWidth",
+    );
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      value: 600,
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      value: 1200,
+    });
+    try {
+      useProjectStore.setState({
+        papers: [
+          {
+            ...mockPapers[1]!,
+            reusedFromCache: true,
+            analysisStatus: "reused_cache",
+          },
+        ],
+      });
+
+      const { container } = render(
+        <ToastProvider>
+          <PaperReviewTable
+            onOpenReader={vi.fn()}
+            onGoToExport={vi.fn()}
+            onGoToIngest={vi.fn()}
+          />
+        </ToastProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText("复用·零耗费")).toBeInTheDocument();
+      });
+      expect(screen.queryByText("待分析")).not.toBeInTheDocument();
+
+      // P1-5: Verify inner table container explicitly sets minWidth matching sum of visible columns
+      const tableInner = container.querySelector('[style*="min-width"]');
+      expect(tableInner).not.toBeNull();
+    } finally {
+      if (origClientHeight) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "clientHeight",
+          origClientHeight,
+        );
+      }
+      if (origClientWidth) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "clientWidth",
+          origClientWidth,
+        );
+      }
+    }
+  });
 });

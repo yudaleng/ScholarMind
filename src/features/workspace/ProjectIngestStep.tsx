@@ -120,6 +120,8 @@ export function ProjectIngestStep() {
     setCountResult(null);
     setDownloadSummary(null);
     setImportResult(null);
+    // P2-7: Clear staged local import files when switching projects
+    setQueuedFiles([]);
   }, [project, settings.defaultDownloadLimit]);
 
   if (!project) {

@@ -953,7 +953,9 @@ export function ProjectAnalyzeStep() {
                       阶段二 · AI 结构化提取队列
                     </span>
                     <span className="font-mono-code text-[11px] text-[var(--text-muted)]">
-                      本轮 {queueDone} / {queueTotal}
+                      {queueTotal > 0
+                        ? `本轮 ${queueDone} / ${queueTotal}`
+                        : `累计 ${overallSucceeded} / ${overallTotal}`}
                     </span>
                   </div>
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--border-default)]">

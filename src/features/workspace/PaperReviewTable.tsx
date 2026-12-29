@@ -78,6 +78,7 @@ interface PaperReviewTableProps {
   onOpenReader: (paperId: string) => void;
   onGoToExport: () => void;
   onGoToIngest: () => void;
+  onDisplayedPapersChange?: (rows: ReviewPaperRowDto[]) => void;
 }
 
 interface ColumnToggleOption {
@@ -93,7 +94,10 @@ function getAnalysisStatusBadge(row: ReviewPaperRowDto): {
   if (row.analysisStatus === "manual_only") {
     return { label: "人工编辑", variant: "outline" };
   }
-  if (row.reusedFromCache && row.analysisStatus === "succeeded") {
+  if (
+    row.analysisStatus === "reused_cache" ||
+    (row.reusedFromCache && row.analysisStatus === "succeeded")
+  ) {
     return { label: "复用·零耗费", variant: "success" };
   }
   if (row.analysisStatus === "succeeded") {
@@ -117,6 +121,7 @@ export function PaperReviewTable({
   onOpenReader,
   onGoToExport,
   onGoToIngest,
+  onDisplayedPapersChange,
 }: PaperReviewTableProps) {
   const { settings, metricCatalog, updateSettings } = useAppStore();
   const {
@@ -284,6 +289,11 @@ export function PaperReviewTable({
     });
   }, [papers, onlyWithAbstract, onlyWithTranslation, onlyEdited]);
 
+  // P2-2: Sync client-filtered paper list up to ProjectWorkspacePage -> PaperReaderModal
+  React.useEffect(() => {
+    onDisplayedPapersChange?.(displayedPapers);
+  }, [displayedPapers, onDisplayedPapersChange]);
+
   // Keep focusedPaperId in sync with selectedPaperId or valid list
   React.useEffect(() => {
     if (selectedPaperId) {
@@ -308,8 +318,14 @@ export function PaperReviewTable({
     count: displayedPapers.length,
     getScrollElement: () => scrollParentRef.current,
     estimateSize: () => rowHeight,
+    initialRect: { width: 1200, height: 600 },
     overscan: 8,
   });
+
+  // P1-4: Re-measure virtual rows whenever density (rowHeight) changes
+  React.useEffect(() => {
+    rowVirtualizer.measure();
+  }, [rowHeight, rowVirtualizer]);
 
   // Keyboard shortcuts (j/k/↑/↓, Enter to open reader, 1/2/3/0 when screeningEnabled)
   React.useEffect(() => {
@@ -724,6 +740,25 @@ export function PaperReviewTable({
   });
 
   const rows = table.getRowModel().rows;
+  // P1-5: Accumulate total minimum width across all visible columns so sticky header & virtual rows never clip during horizontal scroll
+  const totalMinWidth = React.useMemo(() => {
+    const headerGroup = table.getHeaderGroups()[0];
+    if (!headerGroup) return 0;
+    return headerGroup.headers.reduce((sum, h) => {
+      const w = h.id === "title" ? 280 : getColumnWidth(h.id);
+      return sum + w;
+    }, 0);
+  }, [table]);
+
+  // P2-4: Expose ALL 41 EasyScholar metrics in filter select (project's selectedMetrics first)
+  const orderedFilterMetrics = React.useMemo(() => {
+    const selectedSet = new Set(project?.selectedMetrics ?? []);
+    return [...metricCatalog].sort((a, b) => {
+      const aSel = selectedSet.has(a.key) ? 0 : 1;
+      const bSel = selectedSet.has(b.key) ? 0 : 1;
+      return aSel - bSel;
+    });
+  }, [metricCatalog, project?.selectedMetrics]);
   const activeFilterCount =
     countActiveReviewFilters(reviewFilter) +
     (onlyWithAbstract ? 1 : 0) +
@@ -1012,9 +1047,9 @@ export function PaperReviewTable({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__none__">不限</SelectItem>
-                    {metricCatalog.slice(0, 20).map((m) => (
+                    {orderedFilterMetrics.map((m) => (
                       <SelectItem key={m.key} value={m.key}>
-                        {getMetricShortLabel(m.key, metricCatalog)}
+                        {getMetricShortLabel(m.key, metricCatalog)} ({m.label})
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -1233,6 +1268,8 @@ export function PaperReviewTable({
                 onClick={() => {
                   setKeywordDraft("");
                   prevKeywordRef.current = "";
+                  setMetricFilterKey("");
+                  setMetricFilterQuery("");
                   setOnlyWithAbstract(false);
                   setOnlyWithTranslation(false);
                   setOnlyEdited(false);
@@ -1244,7 +1281,12 @@ export function PaperReviewTable({
             )}
           </div>
         ) : (
-          <div className="min-w-full">
+          <div
+            className="min-w-full"
+            style={
+              totalMinWidth > 0 ? { minWidth: `${totalMinWidth}px` } : undefined
+            }
+          >
             {/* Sticky Header Row */}
             <div className="sticky top-0 z-10 flex border-b border-[var(--border-default)] bg-[var(--bg-subtle)] text-[11px] font-semibold text-[var(--text-muted)]">
               {table.getHeaderGroups().map((headerGroup) =>

@@ -2078,18 +2078,14 @@ fn select_and_bind_target_queue(
                                 structured_json: Option<String>,
                                 title_zh: Option<String>,
                                 abstract_zh: Option<String>,
-                                prompt_tokens: i64,
-                                completion_tokens: i64,
-                                estimated_cost_usd: f64,
-                                cost_currency: Option<String>,
                             }
-                            // H1: Merge cached AI originals with this project's existing manual edits via CoW!
+                            // H1 + P1-7: Merge cached AI originals with this project's existing manual edits via CoW,
+                            // recording zero tokens/cost on the cloned target project row so costs are never double-counted.
                             let src: Option<CachedAnalysisCopy> = tx
                                 .query_row(
                                     r#"
                                     SELECT provider_id, model_id, attempts, raw_response,
-                                           structured_json, title_zh, abstract_zh,
-                                           prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency
+                                           structured_json, title_zh, abstract_zh
                                     FROM analysis_results
                                     WHERE id = ?1 AND deleted_at IS NULL
                                     "#,
@@ -2103,10 +2099,6 @@ fn select_and_bind_target_queue(
                                             structured_json: r.get(4)?,
                                             title_zh: r.get(5)?,
                                             abstract_zh: r.get(6)?,
-                                            prompt_tokens: r.get(7)?,
-                                            completion_tokens: r.get(8)?,
-                                            estimated_cost_usd: r.get(9)?,
-                                            cost_currency: r.get(10)?,
                                         })
                                     },
                                 )
@@ -2123,7 +2115,7 @@ fn select_and_bind_target_queue(
                                         prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency,
                                         created_at, updated_at, deleted_at
                                     )
-                                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'succeeded', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, NULL)
+                                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'succeeded', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, 0, 0.0, NULL, ?16, ?16, NULL)
                                     "#,
                                     params![
                                         merged_aid,
@@ -2141,10 +2133,6 @@ fn select_and_bind_target_queue(
                                         s.abstract_zh,
                                         owned_edited_title_zh,
                                         owned_edited_abstract_zh,
-                                        s.prompt_tokens,
-                                        s.completion_tokens,
-                                        s.estimated_cost_usd,
-                                        s.cost_currency,
                                         now,
                                     ],
                                 )?;

@@ -158,19 +158,16 @@ impl HttpReleaseFeedClient {
 #[async_trait]
 impl ReleaseFeedClient for HttpReleaseFeedClient {
     async fn fetch_feed_json(&self, url: &str) -> Result<Value, FeedFetchError> {
-        let trimmed = url.trim();
-        if !trimmed.starts_with("https://")
-            && !trimmed.starts_with("http://127.0.0.1")
-            && !trimmed.starts_with("http://localhost")
-        {
-            return Err(FeedFetchError::Other(
-                "更新源地址必须使用 https:// 协议".into(),
-            ));
-        }
+        let safe_url = sanitize_release_url(url).ok_or_else(|| {
+            FeedFetchError::Other(
+                "更新源地址必须使用安全的 https:// 协议（本机仅允许 127.0.0.1 或 localhost）"
+                    .into(),
+            )
+        })?;
 
         let mut req = self
             .http
-            .get(trimmed)
+            .get(&safe_url)
             .timeout(Duration::from_secs(15))
             .header(
                 reqwest::header::USER_AGENT,
@@ -181,7 +178,7 @@ impl ReleaseFeedClient for HttpReleaseFeedClient {
                 "application/vnd.github+json, application/json",
             );
 
-        if trimmed.contains("api.github.com") {
+        if safe_url.contains("api.github.com") {
             req = req.header("X-GitHub-Api-Version", "2022-11-28");
         }
 
@@ -1116,6 +1113,10 @@ mod tests {
     fn rejects_insecure_http_javascript_and_file_release_urls() {
         assert!(sanitize_release_url("https://github.com/org/repo/releases").is_some());
         assert!(sanitize_release_url("http://127.0.0.1:8080/dl.dmg").is_some());
+        assert!(sanitize_release_url("http://localhost:8080/latest.json").is_some());
+        // P2-10: Prefix spoofing like http://localhost.attacker.com must be strictly rejected
+        assert!(sanitize_release_url("http://localhost.attacker.com/latest.json").is_none());
+        assert!(sanitize_release_url("http://127.0.0.1.evil.example/latest.json").is_none());
         assert!(sanitize_release_url("http://insecure.example.com/app.dmg").is_none());
         assert!(sanitize_release_url("javascript:alert(1)").is_none());
         assert!(sanitize_release_url("file:///Applications/Calculator.app").is_none());
@@ -1228,5 +1229,12 @@ mod tests {
                 .expect("should match target from platforms map");
             assert_eq!(matched.download_url, expected_url);
         }
+
+        // P2-10: HttpReleaseFeedClient rejects spoofed localhost prefix without making any network request
+        let http_client = HttpReleaseFeedClient::new(reqwest::Client::new());
+        let spoof_res = http_client
+            .fetch_feed_json("http://localhost.attacker.com/latest.json")
+            .await;
+        assert!(matches!(spoof_res, Err(FeedFetchError::Other(_))));
     }
 }
