@@ -1,4 +1,5 @@
 pub mod m2;
+pub mod m3;
 
 use std::collections::HashMap;
 use std::fs;
@@ -97,7 +98,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> AppResult<Bootst
     let (templates, counts) = state
         .db
         .run(|conn| {
-            let templates = repo::list_templates(conn)?;
+            let templates = crate::templates::list_templates(conn, false)?;
             let counts = repo::get_database_counts(conn)?;
             Ok((templates, counts))
         })
@@ -343,8 +344,15 @@ pub async fn test_easyscholar_key(
 }
 
 #[tauri::command]
-pub async fn list_templates(state: State<'_, AppState>) -> AppResult<Vec<TemplateDto>> {
-    state.db.run(|conn| repo::list_templates(conn)).await
+pub async fn list_templates(
+    state: State<'_, AppState>,
+    include_all_versions: Option<bool>,
+) -> AppResult<Vec<TemplateDto>> {
+    let all_ver = include_all_versions.unwrap_or(false);
+    state
+        .db
+        .run(move |conn| crate::templates::list_templates(conn, all_ver))
+        .await
 }
 
 #[tauri::command]
@@ -476,7 +484,9 @@ mod tests {
             secrets,
             http_client: build_http_client().unwrap(),
             ncbi_limiter: crate::pubmed::NcbiRateLimiter::new(),
+            easyscholar_limiter: crate::easyscholar::EasyScholarRateLimiter::new(),
             download_tokens: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            batch_runtime: crate::batch::BatchRuntimeRegistry::new(),
             app_data_dir: dir.path().to_path_buf(),
             log_dir: dir.path().join("logs"),
         };

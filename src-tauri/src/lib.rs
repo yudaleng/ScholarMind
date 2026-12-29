@@ -1,6 +1,8 @@
+pub mod batch;
 pub mod commands;
 pub mod db;
 pub mod dedup;
+pub mod easyscholar;
 pub mod error;
 pub mod importers;
 pub mod llm;
@@ -9,14 +11,20 @@ pub mod projects;
 pub mod pubmed;
 pub mod secrets;
 pub mod state;
+pub mod templates;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tauri::Manager;
+use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
+use crate::batch::{
+    recover_interrupted_batch_runs, spawn_sleep_watchdog, BatchRuntimeRegistry,
+    TauriBatchEventSink, APP_CLOSE_WHILE_RUNNING_EVENT,
+};
 use crate::db::{repo, Database};
+use crate::easyscholar::EasyScholarRateLimiter;
 use crate::llm::client::build_http_client;
 use crate::pubmed::NcbiRateLimiter;
 use crate::secrets::SecretManager;
@@ -59,10 +67,14 @@ pub fn run() {
             let db = Database::open(&db_path)
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
 
-            // Startup self-healing: recover projects stuck in 'downloading' state
-            let _ = tauri::async_runtime::block_on(async {
-                db.run(|conn| projects::recover_stale_downloading_projects(conn))
-                    .await
+            // Startup self-healing:
+            // 1) Reset stale 'downloading' projects -> 'paused'
+            // 2) Reset stale 'running' projects -> 'paused' & 'running' analysis_results -> 'unknown_billed'
+            tauri::async_runtime::block_on(async {
+                let _ = db
+                    .run(|conn| projects::recover_stale_downloading_projects(conn))
+                    .await;
+                let _ = db.run(recover_interrupted_batch_runs).await;
             });
 
             let preferred_backend = tauri::async_runtime::block_on(async {
@@ -77,6 +89,12 @@ pub fn run() {
             let http_client = build_http_client()
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
 
+            let batch_runtime = BatchRuntimeRegistry::new();
+
+            // Launch cross-platform system sleep / lid-close watchdog
+            let watchdog_sink = Arc::new(TauriBatchEventSink::new(app.handle().clone()));
+            spawn_sleep_watchdog(batch_runtime.clone(), db.clone(), watchdog_sink);
+
             log::info!(
                 "ScholarMind v{} initialized (db={}, logs={})",
                 env!("CARGO_PKG_VERSION"),
@@ -89,11 +107,24 @@ pub fn run() {
                 secrets,
                 http_client,
                 ncbi_limiter: NcbiRateLimiter::new(),
+                easyscholar_limiter: EasyScholarRateLimiter::new(),
                 download_tokens: Arc::new(Mutex::new(HashMap::new())),
+                batch_runtime,
                 app_data_dir,
                 log_dir,
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app_handle = window.app_handle();
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    if state.batch_runtime.has_active_runs() {
+                        api.prevent_close();
+                        let _ = app_handle.emit(APP_CLOSE_WHILE_RUNNING_EVENT, true);
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_state,
@@ -129,6 +160,25 @@ pub fn run() {
             commands::m2::cancel_pubmed_download,
             commands::m2::inspect_import_files,
             commands::m2::import_local_files,
+            // M3: Custom templates, EasyScholar 41 metrics, Batch analysis scheduler
+            commands::m3::save_template,
+            commands::m3::duplicate_template,
+            commands::m3::delete_template,
+            commands::m3::preview_template_prompt,
+            commands::m3::export_template_json,
+            commands::m3::import_template_json,
+            commands::m3::list_easyscholar_metric_catalog,
+            commands::m3::get_project_journal_metrics,
+            commands::m3::refresh_project_journal_metrics,
+            commands::m3::prepare_batch_analysis,
+            commands::m3::start_batch_analysis,
+            commands::m3::pause_batch_analysis,
+            commands::m3::resume_batch_analysis,
+            commands::m3::rerun_single_paper,
+            commands::m3::retry_failed_papers,
+            commands::m3::get_batch_runtime_status,
+            commands::m3::get_paper_analysis_detail,
+            commands::m3::pause_all_and_exit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ScholarMind Desktop");

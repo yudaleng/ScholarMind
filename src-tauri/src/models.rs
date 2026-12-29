@@ -599,3 +599,175 @@ pub struct ImportBatchResult {
     pub files: Vec<FileImportSummary>,
     pub warnings: Vec<String>,
 }
+
+// ── M3: Templates, EasyScholar 41 Metrics & Batch Analysis Models ─────────
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveTemplateInput {
+    pub id: Option<String>,
+    pub slug: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_zh_cn")]
+    pub output_language: String,
+    pub fields: Vec<TemplateField>,
+    pub custom_instructions: Option<String>,
+}
+
+fn default_zh_cn() -> String {
+    "zh-CN".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplatePromptPreview {
+    pub system_prompt: String,
+    pub user_prompt_sample: String,
+    pub schema_example_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricDefinition {
+    pub key: String,
+    pub label: String,
+    pub category: String,
+    pub category_label: String,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalMetricsDto {
+    pub journal_norm: String,
+    pub journal_raw: String,
+    pub issn: Option<String>,
+    pub eissn: Option<String>,
+    pub publisher: Option<String>,
+    pub subject_area: Option<String>,
+    pub metrics: HashMap<String, String>,
+    pub fetched_at: i64,
+    pub expires_at: i64,
+    pub is_expired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalMetricsRefreshResult {
+    pub project_id: String,
+    pub total_unique_journals: usize,
+    pub cache_hits: usize,
+    pub fetched_from_api: usize,
+    pub failed_or_missing: usize,
+    pub skipped_no_key: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAnalysisOptions {
+    pub concurrency: Option<u32>,
+    pub timeout_secs: Option<u32>,
+    pub include_easyscholar: Option<bool>,
+    pub disable_thinking: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchReadinessCheck {
+    pub key: String,
+    pub label: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPreparationSummary {
+    pub project_id: String,
+    pub total_papers: usize,
+    pub already_succeeded: usize,
+    pub cross_project_cache_hits: usize,
+    pub unknown_billed_skipped: usize,
+    pub pending_to_run: usize,
+    pub uncached_unique_journals: usize,
+    pub estimated_prompt_tokens: u64,
+    pub estimated_completion_tokens: u64,
+    pub estimated_cost: Option<f64>,
+    pub cost_currency: Option<String>,
+    pub model_provider_name: Option<String>,
+    pub model_id: Option<String>,
+    pub template_id: Option<String>,
+    pub template_name: Option<String>,
+    pub template_version: Option<i64>,
+    pub default_concurrency: u32,
+    pub default_timeout_secs: u32,
+    pub has_easyscholar_key: bool,
+    pub selected_metrics_count: usize,
+    pub can_start: bool,
+    pub checks: Vec<BatchReadinessCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchLogEntry {
+    pub timestamp: i64,
+    pub level: String,
+    pub stage: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureReasonCount {
+    pub reason: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchProgressSnapshot {
+    pub project_id: String,
+    pub status: String,
+    pub pause_reason: Option<String>,
+    pub active_stage: String,
+    pub metrics_total: usize,
+    pub metrics_done: usize,
+    pub metrics_skipped: bool,
+    pub analysis_total: usize,
+    pub analysis_done: usize,
+    pub succeeded_count: usize,
+    pub cached_count: usize,
+    pub failed_count: usize,
+    pub unknown_billed_count: usize,
+    pub current_paper_title: Option<String>,
+    pub total_prompt_tokens: i64,
+    pub total_completion_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub top_failure_reasons: Vec<FailureReasonCount>,
+    pub logs: Vec<BatchLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisDetailDto {
+    pub id: String,
+    pub paper_id: String,
+    pub project_id: Option<String>,
+    pub template_id: String,
+    pub template_version: i64,
+    pub provider_id: Option<String>,
+    pub model_id: String,
+    pub status: String,
+    pub attempts: i64,
+    pub raw_response: Option<String>,
+    pub structured_json: Option<serde_json::Value>,
+    pub edited_json: Option<serde_json::Value>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub updated_at: i64,
+}
