@@ -21,6 +21,9 @@ const KEY_DISABLE_THINKING: &str = "disable_thinking_for_reasoning_models";
 const KEY_THEME: &str = "theme";
 const KEY_LANGUAGE: &str = "language";
 const KEY_ONBOARDING_COMPLETED: &str = "onboarding_completed";
+const KEY_AUTO_CHECK_UPDATES: &str = "auto_check_updates";
+const KEY_UPDATE_FEED_URL: &str = "update_feed_url";
+const KEY_LAST_UPDATE_CHECK_AT: &str = "last_update_check_at";
 const KEY_SECRET_BACKEND_PREF: &str = "secret_backend_preference";
 
 pub fn get_setting<T: DeserializeOwned>(conn: &Connection, key: &str) -> AppResult<Option<T>> {
@@ -110,8 +113,21 @@ pub fn load_app_settings(
     if let Some(v) = get_setting::<bool>(conn, KEY_ONBOARDING_COMPLETED)? {
         settings.onboarding_completed = v;
     }
+    if let Some(v) = get_setting::<bool>(conn, KEY_AUTO_CHECK_UPDATES)? {
+        settings.auto_check_updates = v;
+    }
+    if let Some(v) = get_setting::<String>(conn, KEY_UPDATE_FEED_URL)? {
+        settings.update_feed_url = v;
+    }
+    if let Some(v) = get_setting::<Option<i64>>(conn, KEY_LAST_UPDATE_CHECK_AT)? {
+        settings.last_update_check_at = v;
+    }
 
     Ok(settings)
+}
+
+pub fn record_last_update_check_at(conn: &Connection, timestamp_ms: i64) -> AppResult<()> {
+    set_setting(conn, KEY_LAST_UPDATE_CHECK_AT, &Some(timestamp_ms))
 }
 
 pub struct SettingsPatch {
@@ -126,6 +142,8 @@ pub struct SettingsPatch {
     pub theme: Option<String>,
     pub language: Option<String>,
     pub onboarding_completed: Option<bool>,
+    pub auto_check_updates: Option<bool>,
+    pub update_feed_url: Option<String>,
 }
 
 pub fn save_app_settings_patch(conn: &mut Connection, patch: SettingsPatch) -> AppResult<()> {
@@ -184,6 +202,23 @@ pub fn save_app_settings_patch(conn: &mut Connection, patch: SettingsPatch) -> A
     }
     if let Some(done) = patch.onboarding_completed {
         set_setting(&tx, KEY_ONBOARDING_COMPLETED, &done)?;
+    }
+    if let Some(auto_check) = patch.auto_check_updates {
+        set_setting(&tx, KEY_AUTO_CHECK_UPDATES, &auto_check)?;
+    }
+    if let Some(feed_url) = patch.update_feed_url {
+        let trimmed = feed_url.trim().to_string();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("https://")
+            && !trimmed.starts_with("http://127.0.0.1")
+            && !trimmed.starts_with("http://localhost")
+        {
+            return Err(AppError::Validation(
+                "更新源地址必须以 https:// 开头（本机测试允许 http://127.0.0.1 或 http://localhost）"
+                    .into(),
+            ));
+        }
+        set_setting(&tx, KEY_UPDATE_FEED_URL, &trimmed)?;
     }
     tx.commit()?;
     Ok(())

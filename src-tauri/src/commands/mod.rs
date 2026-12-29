@@ -1,6 +1,7 @@
 pub mod m2;
 pub mod m3;
 pub mod m4;
+pub mod m5;
 
 use std::collections::HashMap;
 use std::fs;
@@ -318,6 +319,8 @@ pub async fn update_app_settings(
         theme: input.theme,
         language: input.language,
         onboarding_completed: input.onboarding_completed,
+        auto_check_updates: input.auto_check_updates,
+        update_feed_url: input.update_feed_url,
     };
 
     state
@@ -547,6 +550,8 @@ mod tests {
                         theme: None,
                         language: None,
                         onboarding_completed: None,
+                        auto_check_updates: None,
+                        update_feed_url: None,
                     },
                 )
             })

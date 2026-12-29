@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ScholarMind",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.scholarmind.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -24,13 +24,15 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
     "category": "Education",
+    "publisher": "ScholarMind Lab",
+    "copyright": "Copyright © 2026 ScholarMind Contributors",
     "shortDescription": "Local-first academic literature retrieval and AI extraction workbench",
     "longDescription": "ScholarMind Desktop is a local-first cross-platform academic literature retrieval, multi-format import, batch AI structured extraction, journal metrics evaluation, and screening workbench.",
     "icon": [
@@ -46,12 +48,22 @@
     "windows": {
       "webviewInstallMode": {
         "type": "skip"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false
       }
     },
     "linux": {
       "deb": {
         "section": "science",
-        "priority": "optional"
+        "priority": "optional",
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libsecret-1-0",
+          "libgtk-3-0"
+        ]
       },
       "appimage": {
         "bundleMediaFramework": false

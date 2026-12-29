@@ -1,6 +1,6 @@
 [package]
 name = "scholarmind-desktop"
-version = "0.1.0"
+version = "1.0.0"
 description = "ScholarMind — Local-first Academic Literature & AI Extraction Workbench"
 authors = ["ScholarMind Contributors"]
 edition = "2024"

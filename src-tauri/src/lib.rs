@@ -15,6 +15,7 @@ pub mod review;
 pub mod secrets;
 pub mod state;
 pub mod templates;
+pub mod updater;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -193,6 +194,9 @@ pub fn run() {
             commands::m4::export_project_bundle,
             commands::m4::inspect_backup_archive,
             commands::m4::import_backup_archive,
+            // M5: In-app update check & runtime info
+            commands::m5::check_app_update,
+            commands::m5::get_app_runtime_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ScholarMind Desktop");

@@ -195,6 +195,9 @@ pub struct AppSettings {
     pub theme: String,
     pub language: String,
     pub onboarding_completed: bool,
+    pub auto_check_updates: bool,
+    pub update_feed_url: String,
+    pub last_update_check_at: Option<i64>,
 }
 
 impl Default for AppSettings {
@@ -213,6 +216,9 @@ impl Default for AppSettings {
             theme: "system".to_string(),
             language: "zh-CN".to_string(),
             onboarding_completed: false,
+            auto_check_updates: true,
+            update_feed_url: String::new(),
+            last_update_check_at: None,
         }
     }
 }
@@ -238,6 +244,8 @@ pub struct UpdateAppSettingsInput {
     pub theme: Option<String>,
     pub language: Option<String>,
     pub onboarding_completed: Option<bool>,
+    pub auto_check_updates: Option<bool>,
+    pub update_feed_url: Option<String>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -916,4 +924,36 @@ pub struct BackupImportResult {
     pub imported_analysis_results: usize,
     pub imported_project_papers: usize,
     pub imported_journal_metrics: usize,
+}
+
+// ── M5: In-App Update Check & Runtime Info Models ─────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppRuntimeInfo {
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub app_data_dir: String,
+    pub log_dir: String,
+    pub auto_check_updates: bool,
+    pub update_feed_url: String,
+    pub last_update_check_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    /// "unconfigured" | "up_to_date" | "update_available" | "throttled" | "error"
+    pub status: String,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_name: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub download_url: Option<String>,
+    pub release_page_url: Option<String>,
+    pub matched_asset_name: Option<String>,
+    pub checked_at: Option<i64>,
+    pub message: String,
 }

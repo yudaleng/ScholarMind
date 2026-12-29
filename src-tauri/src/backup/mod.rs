@@ -29,6 +29,8 @@ const PUBLIC_SETTING_KEYS: &[&str] = &[
     "theme",
     "language",
     "onboarding_completed",
+    "auto_check_updates",
+    "update_feed_url",
 ];
 
 #[derive(Debug, Serialize, Deserialize)]
