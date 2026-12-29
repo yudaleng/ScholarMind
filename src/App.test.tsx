@@ -129,7 +129,12 @@ describe("ScholarMind App M1 workbench", () => {
     });
     vi.spyOn(api, "getBootstrapState").mockResolvedValue(mockBootstrap);
     vi.spyOn(api, "listProjects").mockResolvedValue([]);
+    vi.spyOn(api, "listEasyScholarMetricCatalog").mockResolvedValue([]);
     vi.spyOn(api, "onPubMedDownloadProgress").mockResolvedValue(() => {});
+    vi.spyOn(api, "onBatchProgress").mockResolvedValue(() => {});
+    vi.spyOn(api, "onBatchState").mockResolvedValue(() => {});
+    vi.spyOn(api, "onBatchLog").mockResolvedValue(() => {});
+    vi.spyOn(api, "onCloseRequestedWhileRunning").mockResolvedValue(() => {});
   });
 
   it("renders workspace readiness, dual model chips, templates, and settings navigation", async () => {

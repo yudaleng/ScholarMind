@@ -7,6 +7,7 @@ import { extractErrorMessage } from "@/lib/utils";
 import type {
   AppSettings,
   DatabaseCounts,
+  MetricDefinition,
   ProviderDto,
   ProviderPresetInfo,
   SaveProviderInput,
@@ -36,6 +37,7 @@ interface AppStoreState {
   presets: ProviderPresetInfo[];
   providers: ProviderDto[];
   templates: TemplateDto[];
+  metricCatalog: MetricDefinition[];
   counts: DatabaseCounts;
 
   activeSection: NavSection;
@@ -50,6 +52,8 @@ interface AppStoreState {
 
   bootstrap: () => Promise<void>;
   refreshProviders: () => Promise<void>;
+  refreshTemplates: () => Promise<TemplateDto[]>;
+  loadMetricCatalog: () => Promise<MetricDefinition[]>;
   saveProvider: (input: SaveProviderInput) => Promise<ProviderDto>;
   deleteProvider: (providerId: string) => Promise<void>;
   updateSettings: (input: UpdateAppSettingsInput) => Promise<AppSettings>;
@@ -90,6 +94,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
   presets: [],
   providers: [],
   templates: [],
+  metricCatalog: [],
   counts: { papers: 0, projects: 0, templates: 0, providers: 0 },
 
   activeSection: "workspace",
@@ -135,6 +140,21 @@ export const useAppStore = create<AppStoreState>((set) => ({
       providers,
       counts: { ...s.counts, providers: providers.length },
     }));
+  },
+
+  refreshTemplates: async () => {
+    const templates = await api.listTemplates(false);
+    set((s) => ({
+      templates,
+      counts: { ...s.counts, templates: templates.length },
+    }));
+    return templates;
+  },
+
+  loadMetricCatalog: async () => {
+    const catalog = await api.listEasyScholarMetricCatalog();
+    set({ metricCatalog: catalog });
+    return catalog;
   },
 
   saveProvider: async (input) => {

@@ -1,8 +1,16 @@
 import * as React from "react";
-import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
+import { AlertCircle, AlertTriangle, Loader2, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { ToastProvider } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AppShell } from "@/features/layout/AppShell";
@@ -17,9 +25,24 @@ import { useProjectStore } from "@/stores/useProjectStore";
 
 export function App() {
   const { t } = useTranslation();
-  const { loading, initialized, initError, activeSection, bootstrap } =
-    useAppStore();
-  const { loadProjects, setDownloadProgress } = useProjectStore();
+  const {
+    loading,
+    initialized,
+    initError,
+    activeSection,
+    bootstrap,
+    loadMetricCatalog,
+  } = useAppStore();
+  const {
+    loadProjects,
+    refreshActiveProject,
+    setDownloadProgress,
+    applyBatchSnapshot,
+    appendBatchLog,
+  } = useProjectStore();
+
+  const [closeGuardOpen, setCloseGuardOpen] = React.useState(false);
+  const [exiting, setExiting] = React.useState(false);
 
   React.useEffect(() => {
     void bootstrap();
@@ -27,25 +50,68 @@ export function App() {
 
   React.useEffect(() => {
     if (initialized) {
-      void loadProjects().catch(() => {
-        // Handled cleanly in individual views
-      });
+      void loadProjects().catch(() => {});
+      void loadMetricCatalog().catch(() => {});
     }
-  }, [initialized, loadProjects]);
+  }, [initialized, loadProjects, loadMetricCatalog]);
 
+  // Global Tauri event subscriptions (PubMed download, Batch monitor, Close guard)
   React.useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    const cleanups: Array<() => void> = [];
     void api
       .onPubMedDownloadProgress((payload) => {
         setDownloadProgress(payload);
       })
-      .then((fn) => {
-        unlisten = fn;
-      });
+      .then((fn) => cleanups.push(fn));
+
+    void api
+      .onBatchProgress((payload) => {
+        applyBatchSnapshot(payload);
+      })
+      .then((fn) => cleanups.push(fn));
+
+    void api
+      .onBatchState((payload) => {
+        applyBatchSnapshot(payload);
+        if (payload.status !== "running") {
+          void refreshActiveProject().catch(() => {});
+        }
+      })
+      .then((fn) => cleanups.push(fn));
+
+    void api
+      .onBatchLog(({ projectId, entry }) => {
+        appendBatchLog(projectId, entry);
+      })
+      .then((fn) => cleanups.push(fn));
+
+    void api
+      .onCloseRequestedWhileRunning(() => {
+        setCloseGuardOpen(true);
+      })
+      .then((fn) => cleanups.push(fn));
+
     return () => {
-      if (unlisten) unlisten();
+      for (const fn of cleanups) {
+        fn();
+      }
     };
-  }, [setDownloadProgress]);
+  }, [
+    setDownloadProgress,
+    applyBatchSnapshot,
+    appendBatchLog,
+    refreshActiveProject,
+  ]);
+
+  const handlePauseAndExit = async () => {
+    setExiting(true);
+    try {
+      await api.pauseAllAndExit();
+    } finally {
+      setExiting(false);
+      setCloseGuardOpen(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -80,6 +146,38 @@ export function App() {
           {activeSection === "settings" && <SettingsPage />}
         </AppShell>
         <OnboardingWizard />
+
+        <Dialog open={closeGuardOpen} onOpenChange={setCloseGuardOpen}>
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <div className="flex items-center gap-2 text-[var(--status-warning)]">
+                <AlertTriangle className="h-4 w-4" />
+                <DialogTitle>当前有正在运行的批量分析任务</DialogTitle>
+              </div>
+              <DialogDescription>
+                直接关闭可能中断在途模型请求。点击「安全暂停并退出」将立即停止派发新篇目、保存当前进度并安全退出；下次打开后可一键继续仅跑未完成篇目。
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={exiting}
+                onClick={() => setCloseGuardOpen(false)}
+              >
+                取消并继续运行
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                disabled={exiting}
+                onClick={() => void handlePauseAndExit()}
+              >
+                {exiting ? "正在暂停并保存…" : "安全暂停并退出"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </ToastProvider>
     </TooltipProvider>
   );

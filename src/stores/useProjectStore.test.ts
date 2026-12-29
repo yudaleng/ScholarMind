@@ -79,6 +79,28 @@ describe("useProjectStore", () => {
   it("loads projects, selects first active project, and refreshes detail & papers", async () => {
     vi.spyOn(api, "listProjects").mockResolvedValue([sampleProject]);
     vi.spyOn(api, "getProjectDetail").mockResolvedValue(sampleDetail);
+    vi.spyOn(api, "getProjectJournalMetrics").mockResolvedValue({});
+    vi.spyOn(api, "getBatchRuntimeStatus").mockResolvedValue({
+      projectId: "proj-1",
+      status: "idle",
+      pauseReason: null,
+      activeStage: "idle",
+      metricsTotal: 0,
+      metricsDone: 0,
+      metricsSkipped: false,
+      analysisTotal: 0,
+      analysisDone: 0,
+      succeededCount: 0,
+      cachedCount: 1,
+      failedCount: 0,
+      unknownBilledCount: 0,
+      currentPaperTitle: null,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      estimatedCostUsd: 0,
+      topFailureReasons: [],
+      logs: [],
+    });
     vi.spyOn(api, "listProjectPapers").mockResolvedValue([
       {
         paperId: "paper-1",
@@ -119,6 +141,28 @@ describe("useProjectStore", () => {
       .mockResolvedValueOnce([]);
     vi.spyOn(api, "getProjectDetail").mockResolvedValue(sampleDetail);
     vi.spyOn(api, "listProjectPapers").mockResolvedValue([]);
+    vi.spyOn(api, "getProjectJournalMetrics").mockResolvedValue({});
+    vi.spyOn(api, "getBatchRuntimeStatus").mockResolvedValue({
+      projectId: "proj-1",
+      status: "idle",
+      pauseReason: null,
+      activeStage: "idle",
+      metricsTotal: 0,
+      metricsDone: 0,
+      metricsSkipped: false,
+      analysisTotal: 0,
+      analysisDone: 0,
+      succeededCount: 0,
+      cachedCount: 0,
+      failedCount: 0,
+      unknownBilledCount: 0,
+      currentPaperTitle: null,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      estimatedCostUsd: 0,
+      topFailureReasons: [],
+      logs: [],
+    });
     vi.spyOn(api, "deleteProject").mockResolvedValue(undefined);
 
     await useProjectStore.getState().createProject({ name: "肿瘤免疫初筛" });
@@ -127,5 +171,46 @@ describe("useProjectStore", () => {
     await useProjectStore.getState().deleteProject("proj-1");
     expect(useProjectStore.getState().projects).toHaveLength(0);
     expect(useProjectStore.getState().activeProjectId).toBeNull();
+  });
+
+  it("caps live batch logs to 200 entries in memory", () => {
+    useProjectStore.setState({
+      activeProjectId: "proj-1",
+      batchSnapshot: {
+        projectId: "proj-1",
+        status: "running",
+        pauseReason: null,
+        activeStage: "analysis",
+        metricsTotal: 0,
+        metricsDone: 0,
+        metricsSkipped: true,
+        analysisTotal: 250,
+        analysisDone: 0,
+        succeededCount: 0,
+        cachedCount: 0,
+        failedCount: 0,
+        unknownBilledCount: 0,
+        currentPaperTitle: null,
+        totalPromptTokens: 0,
+        totalCompletionTokens: 0,
+        estimatedCostUsd: 0,
+        topFailureReasons: [],
+        logs: [],
+      },
+    });
+
+    for (let i = 0; i < 225; i++) {
+      useProjectStore.getState().appendBatchLog("proj-1", {
+        timestamp: i,
+        level: "info",
+        stage: "analysis",
+        message: `log-${i}`,
+      });
+    }
+
+    const logs = useProjectStore.getState().batchSnapshot?.logs ?? [];
+    expect(logs).toHaveLength(200);
+    expect(logs[0]?.message).toBe("log-25");
+    expect(logs[199]?.message).toBe("log-224");
   });
 });

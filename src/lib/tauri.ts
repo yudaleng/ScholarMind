@@ -5,7 +5,12 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type {
+  AnalysisDetailDto,
   AppSettings,
+  BatchAnalysisOptions,
+  BatchLogEntry,
+  BatchPreparationSummary,
+  BatchProgressSnapshot,
   BootstrapState,
   CreateProjectInput,
   DiagnosticsReport,
@@ -15,6 +20,9 @@ import type {
   ImportBatchResult,
   ImportFileItem,
   InspectedImportFile,
+  JournalMetricsDto,
+  JournalMetricsRefreshResult,
+  MetricDefinition,
   PingResult,
   ProjectDetailDto,
   ProjectPaperDetailDto,
@@ -27,9 +35,11 @@ import type {
   PubMedDownloadSummary,
   PubMedSearchCountResult,
   SaveProviderInput,
+  SaveTemplateInput,
   SecretBackendPreference,
   SecretBackendStatus,
   TemplateDto,
+  TemplatePromptPreview,
   UpdateAppSettingsInput,
   UpdateProjectInput,
   VaultProtectionMode,
@@ -69,7 +79,131 @@ export const api = {
       apiKey: apiKey && apiKey.trim().length > 0 ? apiKey.trim() : null,
     }),
 
-  listTemplates: () => invoke<TemplateDto[]>("list_templates"),
+  listTemplates: (includeAllVersions = false) =>
+    invoke<TemplateDto[]>("list_templates", { includeAllVersions }),
+
+  // ── M3: Templates Center ────────────────────────────────────────────────
+  saveTemplate: (input: SaveTemplateInput) =>
+    invoke<TemplateDto>("save_template", { input }),
+
+  duplicateTemplate: (templateId: string, newName?: string) =>
+    invoke<TemplateDto>("duplicate_template", {
+      templateId,
+      newName: newName ?? null,
+    }),
+
+  deleteTemplate: (templateId: string) =>
+    invoke<void>("delete_template", { templateId }),
+
+  previewTemplatePrompt: (
+    input: SaveTemplateInput,
+    sampleAbstract?: string,
+  ) =>
+    invoke<TemplatePromptPreview>("preview_template_prompt", {
+      input,
+      sampleAbstract: sampleAbstract ?? null,
+    }),
+
+  exportTemplateJson: (templateId: string) =>
+    invoke<string>("export_template_json", { templateId }),
+
+  importTemplateJson: (jsonText: string) =>
+    invoke<TemplateDto>("import_template_json", { jsonText }),
+
+  // ── M3: EasyScholar 41 Metrics ──────────────────────────────────────────
+  listEasyScholarMetricCatalog: () =>
+    invoke<MetricDefinition[]>("list_easyscholar_metric_catalog"),
+
+  getProjectJournalMetrics: (projectId: string) =>
+    invoke<Record<string, JournalMetricsDto>>("get_project_journal_metrics", {
+      projectId,
+    }),
+
+  refreshProjectJournalMetrics: (projectId: string, forceRefresh = false) =>
+    invoke<JournalMetricsRefreshResult>("refresh_project_journal_metrics", {
+      projectId,
+      forceRefresh,
+    }),
+
+  // ── M3: Two-Stage Batch Analysis Scheduler ──────────────────────────────
+  prepareBatchAnalysis: (projectId: string, options?: BatchAnalysisOptions) =>
+    invoke<BatchPreparationSummary>("prepare_batch_analysis", {
+      projectId,
+      options: options ?? null,
+    }),
+
+  startBatchAnalysis: (projectId: string, options?: BatchAnalysisOptions) =>
+    invoke<BatchProgressSnapshot>("start_batch_analysis", {
+      projectId,
+      options: options ?? null,
+    }),
+
+  pauseBatchAnalysis: (projectId: string) =>
+    invoke<boolean>("pause_batch_analysis", { projectId }),
+
+  resumeBatchAnalysis: (projectId: string, options?: BatchAnalysisOptions) =>
+    invoke<BatchProgressSnapshot>("resume_batch_analysis", {
+      projectId,
+      options: options ?? null,
+    }),
+
+  rerunSinglePaper: (projectId: string, paperId: string) =>
+    invoke<BatchProgressSnapshot>("rerun_single_paper", {
+      projectId,
+      paperId,
+    }),
+
+  retryFailedPapers: (projectId: string, includeUnknownBilled = false) =>
+    invoke<BatchProgressSnapshot>("retry_failed_papers", {
+      projectId,
+      includeUnknownBilled,
+    }),
+
+  getBatchRuntimeStatus: (projectId: string) =>
+    invoke<BatchProgressSnapshot>("get_batch_runtime_status", { projectId }),
+
+  getPaperAnalysisDetail: (projectId: string, paperId: string) =>
+    invoke<AnalysisDetailDto | null>("get_paper_analysis_detail", {
+      projectId,
+      paperId,
+    }),
+
+  pauseAllAndExit: () => invoke<void>("pause_all_and_exit"),
+
+  onBatchProgress: async (
+    handler: (payload: BatchProgressSnapshot) => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<BatchProgressSnapshot>("batch://progress", (e) =>
+      handler(e.payload),
+    );
+  },
+
+  onBatchState: async (
+    handler: (payload: BatchProgressSnapshot) => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<BatchProgressSnapshot>("batch://state", (e) =>
+      handler(e.payload),
+    );
+  },
+
+  onBatchLog: async (
+    handler: (payload: { projectId: string; entry: BatchLogEntry }) => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<{ projectId: string; entry: BatchLogEntry }>(
+      "batch://log",
+      (e) => handler(e.payload),
+    );
+  },
+
+  onCloseRequestedWhileRunning: async (
+    handler: () => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen("app://close-requested-while-running", () => handler());
+  },
 
   getSecretBackendStatus: () =>
     invoke<SecretBackendStatus>("get_secret_backend_status"),

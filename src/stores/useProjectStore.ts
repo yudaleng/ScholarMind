@@ -2,7 +2,11 @@ import { create } from "zustand";
 
 import { api } from "@/lib/tauri";
 import type {
+  AnalysisDetailDto,
+  BatchLogEntry,
+  BatchProgressSnapshot,
   CreateProjectInput,
+  JournalMetricsDto,
   PaperSortBy,
   ProjectDetailDto,
   ProjectPaperDetailDto,
@@ -26,7 +30,11 @@ interface ProjectStoreState {
 
   selectedPaperId: string | null;
   selectedPaperDetail: ProjectPaperDetailDto | null;
+  selectedPaperAnalysis: AnalysisDetailDto | null;
   paperDetailLoading: boolean;
+
+  journalMetrics: Record<string, JournalMetricsDto>;
+  batchSnapshot: BatchProgressSnapshot | null;
 
   downloadProgress: PubMedDownloadProgressEvent | null;
 
@@ -52,6 +60,11 @@ interface ProjectStoreState {
   selectPaper: (paperId: string | null) => Promise<void>;
   removePapersFromActiveProject: (paperIds: string[]) => Promise<number>;
 
+  refreshJournalMetrics: (projectId?: string) => Promise<void>;
+  loadBatchRuntimeStatus: (projectId?: string) => Promise<void>;
+  applyBatchSnapshot: (snapshot: BatchProgressSnapshot) => void;
+  appendBatchLog: (projectId: string, entry: BatchLogEntry) => void;
+
   setDownloadProgress: (event: PubMedDownloadProgressEvent | null) => void;
 }
 
@@ -69,7 +82,11 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
 
   selectedPaperId: null,
   selectedPaperDetail: null,
+  selectedPaperAnalysis: null,
   paperDetailLoading: false,
+
+  journalMetrics: {},
+  batchSnapshot: null,
 
   downloadProgress: null,
 
@@ -127,17 +144,21 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
     set({ papersLoading: true });
     try {
       const { searchText, sourceFilter, sortBy } = get();
-      const [detail, papers] = await Promise.all([
+      const [detail, papers, journalMetrics, batchSnapshot] = await Promise.all([
         api.getProjectDetail(projectId),
         api.listProjectPapers(projectId, {
           search: searchText || undefined,
           sourceType: sourceFilter === "all" ? undefined : sourceFilter,
           sortBy,
         }),
+        api.getProjectJournalMetrics(projectId).catch(() => ({})),
+        api.getBatchRuntimeStatus(projectId).catch(() => null),
       ]);
       set((s) => ({
         projectDetail: detail,
         papers,
+        journalMetrics,
+        batchSnapshot,
         papersLoading: false,
         projects: s.projects.map((p) =>
           p.id === detail.project.id ? detail.project : p,
@@ -232,17 +253,86 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   selectPaper: async (paperId) => {
     const projectId = get().activeProjectId;
     if (!paperId || !projectId) {
-      set({ selectedPaperId: null, selectedPaperDetail: null });
+      set({
+        selectedPaperId: null,
+        selectedPaperDetail: null,
+        selectedPaperAnalysis: null,
+      });
       return;
     }
     set({ selectedPaperId: paperId, paperDetailLoading: true });
     try {
-      const detail = await api.getProjectPaperDetail(projectId, paperId);
-      set({ selectedPaperDetail: detail, paperDetailLoading: false });
+      const [detail, analysis] = await Promise.all([
+        api.getProjectPaperDetail(projectId, paperId),
+        api.getPaperAnalysisDetail(projectId, paperId).catch(() => null),
+      ]);
+      set({
+        selectedPaperDetail: detail,
+        selectedPaperAnalysis: analysis,
+        paperDetailLoading: false,
+      });
     } catch (err) {
       set({ paperDetailLoading: false });
       throw err;
     }
+  },
+
+  refreshJournalMetrics: async (projectId) => {
+    const pid = projectId ?? get().activeProjectId;
+    if (!pid) return;
+    const map = await api.getProjectJournalMetrics(pid);
+    if (get().activeProjectId === pid) {
+      set({ journalMetrics: map });
+    }
+  },
+
+  loadBatchRuntimeStatus: async (projectId) => {
+    const pid = projectId ?? get().activeProjectId;
+    if (!pid) return;
+    const snap = await api.getBatchRuntimeStatus(pid);
+    if (get().activeProjectId === pid) {
+      set({ batchSnapshot: snap });
+    }
+  },
+
+  applyBatchSnapshot: (snapshot) => {
+    set((s) => {
+      const nextProjects = s.projects.map((p) =>
+        p.id === snapshot.projectId
+          ? {
+              ...p,
+              status: snapshot.status,
+              pauseReason: snapshot.pauseReason,
+              analyzedCount: snapshot.succeededCount + snapshot.cachedCount,
+              reusedCacheCount: snapshot.cachedCount,
+            }
+          : p,
+      );
+      if (s.activeProjectId !== snapshot.projectId) {
+        return { projects: nextProjects };
+      }
+      const existingLogs = s.batchSnapshot?.logs ?? [];
+      return {
+        projects: nextProjects,
+        batchSnapshot: {
+          ...snapshot,
+          logs: snapshot.logs.length > 0 ? snapshot.logs : existingLogs,
+        },
+      };
+    });
+  },
+
+  appendBatchLog: (projectId, entry) => {
+    set((s) => {
+      if (s.activeProjectId !== projectId || !s.batchSnapshot) return {};
+      const nextLogs = [...s.batchSnapshot.logs.slice(-199), entry];
+      return {
+        batchSnapshot: {
+          ...s.batchSnapshot,
+          logs: nextLogs,
+        },
+      };
+    });
   },
 
   removePapersFromActiveProject: async (paperIds) => {

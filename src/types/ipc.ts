@@ -434,3 +434,145 @@ export interface ImportBatchResult {
   files: FileImportSummary[];
   warnings: string[];
 }
+
+// ── M3: Templates, EasyScholar 41 Metrics & Batch Scheduler Types ─────────
+
+export interface SaveTemplateInput {
+  id?: string;
+  slug?: string;
+  name: string;
+  description?: string;
+  outputLanguage: string;
+  fields: TemplateField[];
+  customInstructions?: string | null;
+}
+
+export interface TemplatePromptPreview {
+  systemPrompt: string;
+  userPromptSample: string;
+  schemaExampleJson: string;
+}
+
+export interface MetricDefinition {
+  key: string;
+  label: string;
+  category: "international" | "china" | "domestic_core" | "university" | string;
+  categoryLabel: string;
+  recommended: boolean;
+}
+
+export interface JournalMetricsDto {
+  journalNorm: string;
+  journalRaw: string;
+  issn: string | null;
+  eissn: string | null;
+  publisher: string | null;
+  subjectArea: string | null;
+  metrics: Record<string, string>;
+  fetchedAt: number;
+  expiresAt: number;
+  isExpired: boolean;
+}
+
+export interface JournalMetricsRefreshResult {
+  projectId: string;
+  totalUniqueJournals: number;
+  cacheHits: number;
+  fetchedFromApi: number;
+  failedOrMissing: number;
+  skippedNoKey: boolean;
+}
+
+export interface BatchAnalysisOptions {
+  concurrency?: number;
+  timeoutSecs?: number;
+  includeEasyscholar?: boolean;
+  disableThinking?: boolean;
+}
+
+export interface BatchReadinessCheck {
+  key: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface BatchPreparationSummary {
+  projectId: string;
+  totalPapers: number;
+  alreadySucceeded: number;
+  crossProjectCacheHits: number;
+  unknownBilledSkipped: number;
+  pendingToRun: number;
+  uncachedUniqueJournals: number;
+  estimatedPromptTokens: number;
+  estimatedCompletionTokens: number;
+  estimatedCost: number | null;
+  costCurrency: string | null;
+  modelProviderName: string | null;
+  modelId: string | null;
+  templateId: string | null;
+  templateName: string | null;
+  templateVersion: number | null;
+  defaultConcurrency: number;
+  defaultTimeoutSecs: number;
+  hasEasyscholarKey: boolean;
+  selectedMetricsCount: number;
+  canStart: boolean;
+  checks: BatchReadinessCheck[];
+}
+
+export interface BatchLogEntry {
+  timestamp: number;
+  level: "info" | "warn" | "error" | string;
+  stage: string;
+  message: string;
+}
+
+export interface FailureReasonCount {
+  reason: string;
+  count: number;
+}
+
+export interface BatchProgressSnapshot {
+  projectId: string;
+  status: string;
+  pauseReason: string | null;
+  activeStage: "idle" | "metrics" | "analysis" | string;
+  metricsTotal: number;
+  metricsDone: number;
+  metricsSkipped: boolean;
+  analysisTotal: number;
+  analysisDone: number;
+  succeededCount: number;
+  cachedCount: number;
+  failedCount: number;
+  unknownBilledCount: number;
+  currentPaperTitle: string | null;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  estimatedCostUsd: number;
+  topFailureReasons: FailureReasonCount[];
+  logs: BatchLogEntry[];
+}
+
+export interface AnalysisDetailDto {
+  id: string;
+  paperId: string;
+  projectId: string | null;
+  templateId: string;
+  templateVersion: number;
+  providerId: string | null;
+  modelId: string;
+  status: string;
+  attempts: number;
+  rawResponse: string | null;
+  structuredJson: Record<string, unknown> | null;
+  editedJson: Record<string, unknown> | null;
+  promptTokens: number;
+  completionTokens: number;
+  estimatedCostUsd: number;
+  errorCode: string | null;
+  errorMessage: string | null;
+  updatedAt: number;
+}

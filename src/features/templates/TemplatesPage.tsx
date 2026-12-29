@@ -1,5 +1,17 @@
 import * as React from "react";
-import { Check, Copy, FileCode2, Info, Sparkles } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Copy,
+  Download,
+  FileCode2,
+  Plus,
+  Save,
+  Sparkles,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
@@ -11,46 +23,285 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { buildTemplateSystemPrompt } from "@/lib/prompt";
-import { cn } from "@/lib/utils";
+import { api } from "@/lib/tauri";
+import { moveFieldItem, validateTemplateDraft } from "@/lib/templateValidation";
+import { cn, extractErrorMessage } from "@/lib/utils";
 import { useAppStore } from "@/stores/useAppStore";
+import type { TemplateDto, TemplateField } from "@/types/ipc";
+
+function emptyField(index: number): TemplateField {
+  return {
+    key: `field_${index}`,
+    label: `自定义字段 ${index}`,
+    description: "请说明需要从文献中提取的具体内容",
+    dataType: "text",
+    required: true,
+  };
+}
 
 export function TemplatesPage() {
   const { t } = useTranslation();
-  const { templates } = useAppStore();
+  const { templates, refreshTemplates } = useAppStore();
   const { pushToast } = useToast();
 
   const [selectedId, setSelectedId] = React.useState<string>(
     () => templates[0]?.id ?? "",
   );
+  const [creatingNew, setCreatingNew] = React.useState(false);
+
+  // Editor state
+  const [name, setName] = React.useState("");
+  const [description, setDescription] = React.useState("");
+  const [outputLanguage, setOutputLanguage] = React.useState("zh-CN");
+  const [customInstructions, setCustomInstructions] = React.useState("");
+  const [fields, setFields] = React.useState<TemplateField[]>([]);
+
+  const [saving, setSaving] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
+  const [importDialogOpen, setImportDialogOpen] = React.useState(false);
+  const [importJsonText, setImportJsonText] = React.useState("");
+  const [exportJsonModal, setExportJsonModal] = React.useState<string | null>(
+    null,
+  );
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = React.useState(false);
 
   React.useEffect(() => {
-    if (!selectedId && templates[0]) {
-      setSelectedId(templates[0].id);
+    if (!creatingNew && (!selectedId || !templates.some((x) => x.id === selectedId))) {
+      setSelectedId(templates[0]?.id ?? "");
     }
-  }, [templates, selectedId]);
+  }, [templates, selectedId, creatingNew]);
 
-  const activeTemplate =
-    templates.find((item) => item.id === selectedId) ?? templates[0] ?? null;
+  const activeTemplate: TemplateDto | null = creatingNew
+    ? null
+    : templates.find((item) => item.id === selectedId) ?? templates[0] ?? null;
 
-  const systemPrompt = React.useMemo(
-    () => (activeTemplate ? buildTemplateSystemPrompt(activeTemplate) : ""),
-    [activeTemplate],
+  const isReadOnly = !creatingNew && Boolean(activeTemplate?.isBuiltin);
+
+  // Sync editor fields when selection changes
+  React.useEffect(() => {
+    if (creatingNew) return;
+    if (activeTemplate) {
+      setName(activeTemplate.name);
+      setDescription(activeTemplate.description);
+      setOutputLanguage(activeTemplate.outputLanguage);
+      setCustomInstructions(activeTemplate.customInstructions ?? "");
+      setFields(activeTemplate.fields.map((f) => ({ ...f })));
+    }
+  }, [activeTemplate, creatingNew]);
+
+  const previewTemplateObj: TemplateDto = React.useMemo(
+    () => ({
+      id: activeTemplate?.id ?? "draft",
+      slug: activeTemplate?.slug ?? "custom-draft",
+      name: name.trim() || "未命名模板",
+      version: activeTemplate?.version ?? 1,
+      isBuiltin: isReadOnly,
+      description,
+      outputLanguage,
+      fields,
+      customInstructions: customInstructions.trim() || null,
+      createdAt: 0,
+      updatedAt: 0,
+    }),
+    [
+      activeTemplate,
+      name,
+      isReadOnly,
+      description,
+      outputLanguage,
+      fields,
+      customInstructions,
+    ],
   );
 
+  const systemPrompt = React.useMemo(
+    () => buildTemplateSystemPrompt(previewTemplateObj),
+    [previewTemplateObj],
+  );
+
+  const startCreateNew = () => {
+    setCreatingNew(true);
+    setName("新自定义科研模板");
+    setDescription("面向特定课题的结构化提取字段模板");
+    setOutputLanguage("zh-CN");
+    setCustomInstructions("若摘要未报告某项数值，请严格返回 null，切勿猜测。");
+    setFields([
+      {
+        key: "research_question",
+        label: "研究问题",
+        description: "文献试图解决的核心科学问题",
+        dataType: "text",
+        required: true,
+      },
+      {
+        key: "key_findings",
+        label: "核心发现",
+        description: "主要定量结果与核心结论",
+        dataType: "text",
+        required: true,
+      },
+    ]);
+  };
+
+  const handleSaveCustom = async () => {
+    const check = validateTemplateDraft(name, fields);
+    if (!check.valid) {
+      pushToast({
+        title: "模板校验未通过",
+        description: check.errors[0],
+        variant: "error",
+      });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const prevVersion = activeTemplate?.version ?? 1;
+      const saved = await api.saveTemplate({
+        id: creatingNew ? undefined : activeTemplate?.id,
+        name: name.trim(),
+        description: description.trim(),
+        outputLanguage,
+        fields,
+        customInstructions: customInstructions.trim() || null,
+      });
+      await refreshTemplates();
+      setCreatingNew(false);
+      setSelectedId(saved.id);
+      pushToast({
+        title:
+          !creatingNew && saved.version > prevVersion
+            ? `已保存为新版本 v${saved.version}`
+            : `模板已保存：${saved.name}`,
+        description:
+          !creatingNew && saved.version > prevVersion
+            ? "原版本已被项目/分析记录引用，已自动冻结旧版并生成新版快照。"
+            : undefined,
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "保存模板失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDuplicate = async (tpl: TemplateDto) => {
+    try {
+      const dup = await api.duplicateTemplate(tpl.id, `${tpl.name}（自定义）`);
+      await refreshTemplates();
+      setCreatingNew(false);
+      setSelectedId(dup.id);
+      pushToast({
+        title: `已派生自定义模板：${dup.name}`,
+        description: "现在可以自由增删或调整提取字段。",
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "复制模板失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
+  };
+
+  const handleDeleteCustom = async () => {
+    if (!activeTemplate || activeTemplate.isBuiltin) return;
+    try {
+      await api.deleteTemplate(activeTemplate.id);
+      const nextList = await refreshTemplates();
+      setDeleteConfirmOpen(false);
+      setSelectedId(nextList[0]?.id ?? "");
+      pushToast({
+        title: `已删除自定义模板：${activeTemplate.name}`,
+        variant: "default",
+      });
+    } catch (err) {
+      pushToast({
+        title: "删除模板失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
+  };
+
+  const handleExportJson = async (tpl: TemplateDto) => {
+    try {
+      const jsonText = await api.exportTemplateJson(tpl.id);
+      setExportJsonModal(jsonText);
+    } catch (err) {
+      pushToast({
+        title: "导出模板 JSON 失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
+  };
+
+  const handleImportJson = async () => {
+    if (!importJsonText.trim()) return;
+    try {
+      const imported = await api.importTemplateJson(importJsonText);
+      await refreshTemplates();
+      setImportDialogOpen(false);
+      setImportJsonText("");
+      setCreatingNew(false);
+      setSelectedId(imported.id);
+      pushToast({
+        title: `已导入模板：${imported.name}`,
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "导入模板失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
+  };
+
   const handleCopyPrompt = async () => {
-    if (!systemPrompt) return;
     try {
       await navigator.clipboard.writeText(systemPrompt);
       setCopied(true);
       pushToast({ title: t("templates.copied"), variant: "success" });
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      pushToast({ title: "复制失败，请手动选中复制", variant: "error" });
+      pushToast({ title: "复制失败，请手动复制", variant: "error" });
     }
+  };
+
+  const updateField = (idx: number, patch: Partial<TemplateField>) => {
+    setFields((prev) =>
+      prev.map((f, i) => (i === idx ? { ...f, ...patch } : f)),
+    );
   };
 
   return (
@@ -61,30 +312,39 @@ export function TemplatesPage() {
             {t("templates.title")}
           </h1>
           <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-            {t("templates.subtitle")}
+            可视化配置多字段 JSON 科研提取模板，支持版本冻结保护、课题组 JSON 分享与实时 System Prompt 预览。
           </p>
         </div>
-        <Badge variant="outline">
-          <Sparkles className="h-3 w-3" />
-          已内置 {templates.length} 套科研模板
-        </Badge>
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setImportDialogOpen(true)}
+          >
+            <Upload className="h-3.5 w-3.5" />
+            导入 JSON
+          </Button>
+          <Button type="button" size="sm" onClick={startCreateNew}>
+            <Plus className="h-3.5 w-3.5" />
+            新建自定义模板
+          </Button>
+        </div>
       </div>
 
-      <div className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/70 px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
-        <Info className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
-        <span>{t("templates.readonlyNotice")}</span>
-      </div>
-
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[290px_minmax(0,1fr)]">
-        {/* Template List */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[280px_minmax(0,1fr)]">
+        {/* Template Roster */}
         <div className="space-y-2">
           {templates.map((tpl) => {
-            const active = tpl.id === activeTemplate?.id;
+            const active = !creatingNew && tpl.id === activeTemplate?.id;
             return (
               <button
                 key={tpl.id}
                 type="button"
-                onClick={() => setSelectedId(tpl.id)}
+                onClick={() => {
+                  setCreatingNew(false);
+                  setSelectedId(tpl.id);
+                }}
                 className={cn(
                   "w-full rounded-lg border p-3.5 text-left transition-colors cursor-pointer",
                   active
@@ -93,18 +353,22 @@ export function TemplatesPage() {
                 )}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
                     {tpl.name}
                   </span>
-                  {tpl.isBuiltin && (
-                    <Badge variant="default">{t("templates.builtinBadge")}</Badge>
+                  {tpl.isBuiltin ? (
+                    <Badge variant="default">内置</Badge>
+                  ) : (
+                    <Badge variant="secondary">自定义</Badge>
                   )}
                 </div>
-                <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-muted)] line-clamp-2">
-                  {tpl.description}
+                <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  {tpl.description || "无描述"}
                 </p>
                 <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                  <span className="font-mono-code">{tpl.slug}</span>
+                  <span className="font-mono-code truncate max-w-[160px]">
+                    {tpl.slug}
+                  </span>
                   <span>
                     v{tpl.version} · {tpl.fields.length} 字段
                   </span>
@@ -114,30 +378,158 @@ export function TemplatesPage() {
           })}
         </div>
 
-        {/* Template Details + Prompt Preview */}
-        {activeTemplate && (
-          <div className="space-y-4">
-            <Card>
-              <CardHeader>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <CardTitle>{activeTemplate.name}</CardTitle>
+        {/* Editor / Preview Panel */}
+        <div className="space-y-4">
+          <Card>
+            <CardHeader className="flex-row flex-wrap items-start justify-between gap-2 space-y-0">
+              <div>
+                <div className="flex items-center gap-2">
+                  <CardTitle>
+                    {creatingNew
+                      ? "新建自定义模板"
+                      : activeTemplate?.name ?? "模板详情"}
+                  </CardTitle>
+                  {!creatingNew && activeTemplate && (
                     <Badge variant="outline" className="font-mono-code">
                       {activeTemplate.slug} · v{activeTemplate.version}
                     </Badge>
-                  </div>
-                  <Badge variant="secondary">
-                    输出语言：{activeTemplate.outputLanguage}
-                  </Badge>
+                  )}
                 </div>
-                <CardDescription>{activeTemplate.description}</CardDescription>
-              </CardHeader>
+                <CardDescription className="mt-1">
+                  {isReadOnly
+                    ? "内置模板不可直接覆写；点击右侧「复制为自定义模板」即可派生编辑。"
+                    : "若此模板已被项目或分析记录引用，保存时将自动递增版本号并保留历史快照。"}
+                </CardDescription>
+              </div>
 
-              <CardContent className="space-y-4">
-                <div>
-                  <h4 className="mb-2 text-xs font-semibold text-[var(--text-secondary)]">
-                    {t("templates.fieldsHeading")}（{activeTemplate.fields.length}）
-                  </h4>
+              <div className="flex flex-wrap items-center gap-2">
+                {activeTemplate && !creatingNew && (
+                  <>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleExportJson(activeTemplate)}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      导出 JSON
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleDuplicate(activeTemplate)}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      复制为自定义
+                    </Button>
+                  </>
+                )}
+                {!isReadOnly && (
+                  <>
+                    {!creatingNew && activeTemplate && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="text-[var(--status-danger)] hover:text-[var(--status-danger)]"
+                        onClick={() => setDeleteConfirmOpen(true)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        删除
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={saving}
+                      onClick={() => void handleSaveCustom()}
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {saving ? "保存中…" : "保存模板"}
+                    </Button>
+                  </>
+                )}
+              </div>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              {/* Metadata Fields */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="tpl-name">模板名称</Label>
+                  <Input
+                    id="tpl-name"
+                    value={name}
+                    disabled={isReadOnly}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>输出语言</Label>
+                  <Select
+                    value={outputLanguage}
+                    disabled={isReadOnly}
+                    onValueChange={setOutputLanguage}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="zh-CN">简体中文 (zh-CN)</SelectItem>
+                      <SelectItem value="en-US">English (en-US)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="tpl-desc">适用场景说明</Label>
+                  <Input
+                    id="tpl-desc"
+                    value={description}
+                    disabled={isReadOnly}
+                    onChange={(e) => setDescription(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="tpl-instr">补充约束指令（可选）</Label>
+                  <Input
+                    id="tpl-instr"
+                    value={customInstructions}
+                    disabled={isReadOnly}
+                    onChange={(e) => setCustomInstructions(e.target.value)}
+                    placeholder="例如：保留 p 值与 95% CI，未提及返回 null"
+                  />
+                </div>
+              </div>
+
+              {/* Fields Table / Editor */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                    结构化提取字段（{fields.length}）
+                  </span>
+                  {!isReadOnly && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        setFields((prev) => [
+                          ...prev,
+                          emptyField(prev.length + 1),
+                        ])
+                      }
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      添加字段
+                    </Button>
+                  )}
+                </div>
+
+                {isReadOnly ? (
                   <div className="overflow-hidden rounded-lg border border-[var(--border-default)]">
                     <table className="w-full border-collapse text-left text-xs">
                       <thead>
@@ -149,17 +541,17 @@ export function TemplatesPage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)]">
-                        {activeTemplate.fields.map((field) => (
+                        {fields.map((field) => (
                           <tr key={field.key}>
-                            <td className="whitespace-nowrap px-3 py-2.5 font-medium text-[var(--text-primary)]">
+                            <td className="whitespace-nowrap px-3 py-2.5 font-medium">
                               <div className="flex items-center gap-1.5">
                                 <span>{field.label}</span>
                                 <Badge
-                                  variant={field.required ? "default" : "outline"}
+                                  variant={
+                                    field.required ? "default" : "outline"
+                                  }
                                 >
-                                  {field.required
-                                    ? t("templates.required")
-                                    : t("templates.optional")}
+                                  {field.required ? "必填" : "可选"}
                                 </Badge>
                               </div>
                             </td>
@@ -177,50 +569,247 @@ export function TemplatesPage() {
                       </tbody>
                     </table>
                   </div>
-                </div>
+                ) : (
+                  <div className="space-y-2">
+                    {fields.map((field, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/35 p-3 space-y-2"
+                      >
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_110px_auto]">
+                          <Input
+                            className="font-mono-code h-7 text-xs"
+                            value={field.key}
+                            onChange={(e) =>
+                              updateField(idx, { key: e.target.value })
+                            }
+                            placeholder="json_key"
+                            aria-label="字段 JSON Key"
+                          />
+                          <Input
+                            className="h-7 text-xs"
+                            value={field.label}
+                            onChange={(e) =>
+                              updateField(idx, { label: e.target.value })
+                            }
+                            placeholder="中文显示标签"
+                            aria-label="字段标签"
+                          />
+                          <Select
+                            value={field.dataType}
+                            onValueChange={(v) =>
+                              updateField(idx, { dataType: v })
+                            }
+                          >
+                            <SelectTrigger className="h-7 text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="text">text</SelectItem>
+                              <SelectItem value="number">number</SelectItem>
+                              <SelectItem value="enum">enum</SelectItem>
+                              <SelectItem value="boolean">boolean</SelectItem>
+                              <SelectItem value="list">list</SelectItem>
+                            </SelectContent>
+                          </Select>
+                          <div className="flex items-center justify-end gap-1">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7"
+                              disabled={idx === 0}
+                              onClick={() =>
+                                setFields((prev) =>
+                                  moveFieldItem(prev, idx, -1),
+                                )
+                              }
+                              aria-label="上移字段"
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7"
+                              disabled={idx === fields.length - 1}
+                              onClick={() =>
+                                setFields((prev) => moveFieldItem(prev, idx, 1))
+                              }
+                              aria-label="下移字段"
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7 text-[var(--status-danger)]"
+                              disabled={fields.length <= 1}
+                              onClick={() =>
+                                setFields((prev) =>
+                                  prev.filter((_, i) => i !== idx),
+                                )
+                              }
+                              aria-label="删除字段"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        </div>
 
-                {activeTemplate.customInstructions && (
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 p-3">
-                    <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                      模板补充约束指令
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-                      {activeTemplate.customInstructions}
-                    </p>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <Input
+                            className="h-7 flex-1 text-xs"
+                            value={field.description}
+                            onChange={(e) =>
+                              updateField(idx, { description: e.target.value })
+                            }
+                            placeholder="详细描述该字段需要提取的内容与口径…"
+                          />
+                          <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                            <Switch
+                              checked={field.required}
+                              onCheckedChange={(checked) =>
+                                updateField(idx, { required: checked })
+                              }
+                            />
+                            必填
+                          </label>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
+              </div>
 
-                <Separator />
+              <Separator />
 
-                <div>
-                  <div className="mb-2 flex items-center justify-between">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
-                      <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                      {t("templates.promptHeading")}
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => void handleCopyPrompt()}
-                    >
-                      {copied ? (
-                        <Check className="h-3.5 w-3.5 text-[var(--status-success)]" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      {copied ? t("templates.copied") : t("templates.copyPrompt")}
-                    </Button>
+              {/* Real-time System Prompt Preview */}
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
+                    <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    实时生成的 System Prompt 预览
                   </div>
-                  <pre className="font-mono-code max-h-80 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                    {systemPrompt}
-                  </pre>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void handleCopyPrompt()}
+                  >
+                    {copied ? (
+                      <Check className="h-3.5 w-3.5 text-[var(--status-success)]" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    {copied ? t("templates.copied") : t("templates.copyPrompt")}
+                  </Button>
                 </div>
-              </CardContent>
-            </Card>
-          </div>
-        )}
+                <pre className="font-mono-code max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                  {systemPrompt}
+                </pre>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
       </div>
+
+      {/* Import Template JSON Dialog */}
+      <Dialog open={importDialogOpen} onOpenChange={setImportDialogOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>导入课题组模板 JSON</DialogTitle>
+            <DialogDescription>
+              粘贴从 ScholarMind 导出的模板 JSON，将作为新的自定义模板加入本地库。
+            </DialogDescription>
+          </DialogHeader>
+          <Textarea
+            className="font-mono-code min-h-[200px] text-xs"
+            value={importJsonText}
+            onChange={(e) => setImportJsonText(e.target.value)}
+            placeholder='{"schemaVersion": 1, "name": "...", "fields": [...]}'
+          />
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setImportDialogOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              disabled={!importJsonText.trim()}
+              onClick={() => void handleImportJson()}
+            >
+              导入模板
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Export Template JSON Dialog */}
+      <Dialog
+        open={Boolean(exportJsonModal)}
+        onOpenChange={(open) => !open && setExportJsonModal(null)}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>导出模板 JSON（课题组分享）</DialogTitle>
+            <DialogDescription>
+              复制以下 JSON 分享给课题组成员，对方可在模板中心一键导入。
+            </DialogDescription>
+          </DialogHeader>
+          <pre className="font-mono-code max-h-72 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3 text-[11px]">
+            {exportJsonModal}
+          </pre>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setExportJsonModal(null)}
+            >
+              关闭
+            </Button>
+            <Button
+              onClick={() => {
+                if (exportJsonModal) {
+                  void navigator.clipboard.writeText(exportJsonModal);
+                  pushToast({ title: "模板 JSON 已复制到剪贴板", variant: "success" });
+                }
+              }}
+            >
+              <Copy className="h-3.5 w-3.5" />
+              复制 JSON
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Confirm Dialog */}
+      <Dialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>确认删除自定义模板？</DialogTitle>
+            <DialogDescription>
+              将软删除「{activeTemplate?.name}」，不影响历史已生成的 AI 分析结果。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setDeleteConfirmOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => void handleDeleteCustom()}
+            >
+              确认删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
