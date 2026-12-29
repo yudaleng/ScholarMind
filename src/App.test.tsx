@@ -10,7 +10,7 @@ import { useProjectStore } from "@/stores/useProjectStore";
 import type { BootstrapState } from "@/types/ipc";
 
 const mockBootstrap: BootstrapState = {
-  appVersion: "0.1.0",
+  appVersion: "1.0.0",
   settings: {
     queryGenerationSlot: {
       providerId: "prov-1",
@@ -31,6 +31,9 @@ const mockBootstrap: BootstrapState = {
     theme: "system",
     language: "zh-CN",
     onboardingCompleted: true,
+    autoCheckUpdates: true,
+    updateFeedUrl: "",
+    lastUpdateCheckAt: null,
   },
   secretBackend: {
     activeBackend: "os_keychain",
@@ -130,6 +133,29 @@ describe("ScholarMind App M1 workbench", () => {
     vi.spyOn(api, "getBootstrapState").mockResolvedValue(mockBootstrap);
     vi.spyOn(api, "listProjects").mockResolvedValue([]);
     vi.spyOn(api, "listEasyScholarMetricCatalog").mockResolvedValue([]);
+    vi.spyOn(api, "getAppRuntimeInfo").mockResolvedValue({
+      appVersion: "1.0.0",
+      os: "macos",
+      arch: "aarch64",
+      appDataDir: "/tmp/scholarmind-data",
+      logDir: "/tmp/scholarmind-logs",
+      autoCheckUpdates: true,
+      updateFeedUrl: "",
+      lastUpdateCheckAt: null,
+    });
+    vi.spyOn(api, "checkAppUpdate").mockResolvedValue({
+      status: "unconfigured",
+      currentVersion: "1.0.0",
+      latestVersion: null,
+      releaseName: null,
+      releaseNotes: null,
+      publishedAt: null,
+      downloadUrl: null,
+      releasePageUrl: null,
+      matchedAssetName: null,
+      checkedAt: null,
+      message: "当前为本机开发版，填入 Releases 地址后即可开启在线检查",
+    });
     vi.spyOn(api, "onPubMedDownloadProgress").mockResolvedValue(() => {});
     vi.spyOn(api, "onBatchProgress").mockResolvedValue(() => {});
     vi.spyOn(api, "onBatchState").mockResolvedValue(() => {});
@@ -180,6 +206,13 @@ describe("ScholarMind App M1 workbench", () => {
         screen.getByText("零密钥便携归档设计（安全可分享）"),
       ).toBeInTheDocument();
       expect(screen.getByText("一键导出整库备份")).toBeInTheDocument();
+    });
+
+    // Navigate to About & Updates tab inside Settings
+    await user.click(screen.getByRole("tab", { name: "关于与更新" }));
+    await waitFor(() => {
+      expect(screen.getByText("ScholarMind Desktop")).toBeInTheDocument();
+      expect(screen.getByText("立即检查更新")).toBeInTheDocument();
     });
   });
 

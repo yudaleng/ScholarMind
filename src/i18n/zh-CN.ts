@@ -68,6 +68,7 @@ export const zhCN = {
       backup: "备份与迁移",
       security: "安全与诊断",
       appearance: "外观与语言",
+      about: "关于与更新",
     },
   },
 } as const;

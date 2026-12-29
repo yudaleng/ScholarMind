@@ -5,6 +5,7 @@ import { api } from "@/lib/tauri";
 import { applyThemePreference } from "@/lib/theme";
 import { extractErrorMessage } from "@/lib/utils";
 import type {
+  AppRuntimeInfo,
   AppSettings,
   DatabaseCounts,
   MetricDefinition,
@@ -15,6 +16,7 @@ import type {
   SecretBackendStatus,
   TemplateDto,
   UpdateAppSettingsInput,
+  UpdateCheckResult,
   VaultProtectionMode,
 } from "@/types/ipc";
 
@@ -26,7 +28,8 @@ export type SettingsTab =
   | "batch"
   | "backup"
   | "security"
-  | "appearance";
+  | "appearance"
+  | "about";
 
 interface AppStoreState {
   loading: boolean;
@@ -40,6 +43,10 @@ interface AppStoreState {
   templates: TemplateDto[];
   metricCatalog: MetricDefinition[];
   counts: DatabaseCounts;
+  runtimeInfo: AppRuntimeInfo | null;
+  updateResult: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  updateDialogOpen: boolean;
 
   activeSection: NavSection;
   activeSettingsTab: SettingsTab;
@@ -50,11 +57,14 @@ interface AppStoreState {
   openSettingsTab: (tab: SettingsTab) => void;
   toggleSidebar: () => void;
   setOnboardingOpen: (open: boolean) => void;
+  setUpdateDialogOpen: (open: boolean) => void;
 
   bootstrap: () => Promise<void>;
   refreshProviders: () => Promise<void>;
   refreshTemplates: () => Promise<TemplateDto[]>;
   loadMetricCatalog: () => Promise<MetricDefinition[]>;
+  loadRuntimeInfo: () => Promise<AppRuntimeInfo>;
+  checkForUpdates: (force?: boolean) => Promise<UpdateCheckResult>;
   saveProvider: (input: SaveProviderInput) => Promise<ProviderDto>;
   deleteProvider: (providerId: string) => Promise<void>;
   updateSettings: (input: UpdateAppSettingsInput) => Promise<AppSettings>;
@@ -83,13 +93,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
   language: "zh-CN",
   onboardingCompleted: false,
+  autoCheckUpdates: true,
+  updateFeedUrl: "",
+  lastUpdateCheckAt: null,
 };
 
 export const useAppStore = create<AppStoreState>((set) => ({
   loading: true,
   initialized: false,
   initError: null,
-  appVersion: "0.1.0",
+  appVersion: "1.0.0",
   settings: DEFAULT_SETTINGS,
   secretBackend: null,
   presets: [],
@@ -97,6 +110,10 @@ export const useAppStore = create<AppStoreState>((set) => ({
   templates: [],
   metricCatalog: [],
   counts: { papers: 0, projects: 0, templates: 0, providers: 0 },
+  runtimeInfo: null,
+  updateResult: null,
+  checkingUpdate: false,
+  updateDialogOpen: false,
 
   activeSection: "workspace",
   activeSettingsTab: "providers",
@@ -108,6 +125,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
     set({ activeSection: "settings", activeSettingsTab: tab }),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
   setOnboardingOpen: (open) => set({ onboardingOpen: open }),
+  setUpdateDialogOpen: (open) => set({ updateDialogOpen: open }),
 
   bootstrap: async () => {
     set({ loading: true, initError: null });
@@ -156,6 +174,40 @@ export const useAppStore = create<AppStoreState>((set) => ({
     const catalog = await api.listEasyScholarMetricCatalog();
     set({ metricCatalog: catalog });
     return catalog;
+  },
+
+  loadRuntimeInfo: async () => {
+    const info = await api.getAppRuntimeInfo();
+    set({ runtimeInfo: info });
+    return info;
+  },
+
+  checkForUpdates: async (force = false) => {
+    set({ checkingUpdate: true });
+    try {
+      const result = await api.checkAppUpdate(force);
+      set((s) => ({
+        checkingUpdate: false,
+        updateResult: result,
+        settings:
+          result.checkedAt &&
+          (result.status === "up_to_date" ||
+            result.status === "update_available")
+            ? { ...s.settings, lastUpdateCheckAt: result.checkedAt }
+            : s.settings,
+        runtimeInfo:
+          s.runtimeInfo &&
+          result.checkedAt &&
+          (result.status === "up_to_date" ||
+            result.status === "update_available")
+            ? { ...s.runtimeInfo, lastUpdateCheckAt: result.checkedAt }
+            : s.runtimeInfo,
+      }));
+      return result;
+    } catch (err) {
+      set({ checkingUpdate: false });
+      throw err;
+    }
   },
 
   saveProvider: async (input) => {

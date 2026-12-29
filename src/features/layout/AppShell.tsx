@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  ArrowUpCircle,
   BookMarked,
   Cpu,
   FolderKanban,
@@ -25,6 +26,7 @@ import {
   getSystemColorScheme,
   resolveEffectiveScheme,
 } from "@/lib/theme";
+import { hasUpdateAvailable } from "@/lib/updater";
 import { cn } from "@/lib/utils";
 import { type NavSection, useAppStore } from "@/stores/useAppStore";
 
@@ -39,6 +41,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     toggleSidebar,
     settings,
     updateSettings,
+    updateResult,
+    setUpdateDialogOpen,
   } = useAppStore();
 
   const [systemScheme, setSystemScheme] = React.useState<"light" | "dark">(() =>
@@ -217,8 +221,45 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Multi-project list panel */}
         {!sidebarCollapsed ? <ProjectSidebarPanel /> : <div className="flex-1" />}
 
-        {/* Bottom-left: Dual Model Slot Chips + Quick Theme Switch */}
+        {/* Bottom-left: Optional Update Pill + Dual Model Slot Chips + Quick Theme Switch */}
         <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-2.5">
+          {hasUpdateAvailable(updateResult) &&
+            (sidebarCollapsed ? (
+              <div className="flex justify-center">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 text-[var(--accent-primary)]"
+                      onClick={() => setUpdateDialogOpen(true)}
+                      aria-label={`新版本 v${updateResult.latestVersion}`}
+                    >
+                      <ArrowUpCircle className="h-4 w-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">
+                    新版本 v{updateResult.latestVersion}
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setUpdateDialogOpen(true)}
+                className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)]/70 px-2.5 py-1.5 text-left text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-soft)] cursor-pointer"
+              >
+                <span className="flex items-center gap-1.5 truncate">
+                  <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    新版本 v{updateResult.latestVersion}
+                  </span>
+                </span>
+                <span className="shrink-0 text-[10px] opacity-80">查看</span>
+              </button>
+            ))}
+
           {!sidebarCollapsed && (
             <button
               type="button"

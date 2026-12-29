@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { AboutUpdatesTab } from "@/features/settings/AboutUpdatesTab";
 import { AppearanceTab } from "@/features/settings/AppearanceTab";
 import { BackupMigrationTab } from "@/features/settings/BackupMigrationTab";
 import { BatchDefaultsTab } from "@/features/settings/BatchDefaultsTab";
@@ -45,6 +46,7 @@ export function SettingsPage() {
           <TabsTrigger value="appearance">
             {t("settings.tabs.appearance")}
           </TabsTrigger>
+          <TabsTrigger value="about">{t("settings.tabs.about")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="providers">
@@ -67,6 +69,9 @@ export function SettingsPage() {
         </TabsContent>
         <TabsContent value="appearance">
           <AppearanceTab />
+        </TabsContent>
+        <TabsContent value="about">
+          <AboutUpdatesTab />
         </TabsContent>
       </Tabs>
     </div>

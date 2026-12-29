@@ -68,6 +68,7 @@ export const enUS = {
       backup: "Backup & Migration",
       security: "Security & Diagnostics",
       appearance: "Appearance & Language",
+      about: "About & Updates",
     },
   },
 } as const;

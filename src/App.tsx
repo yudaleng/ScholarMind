@@ -14,6 +14,7 @@ import {
 import { ToastProvider } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AppShell } from "@/features/layout/AppShell";
+import { UpdateDialog } from "@/features/layout/UpdateDialog";
 import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
 import { SearchImportPage } from "@/features/search/SearchImportPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
@@ -30,8 +31,10 @@ export function App() {
     initialized,
     initError,
     activeSection,
+    settings,
     bootstrap,
     loadMetricCatalog,
+    checkForUpdates,
   } = useAppStore();
   const {
     loadProjects,
@@ -54,6 +57,25 @@ export function App() {
       void loadMetricCatalog().catch(() => {});
     }
   }, [initialized, loadProjects, loadMetricCatalog]);
+
+  // Silent background update check on launch (only when enabled + feed URL configured; backend enforces 24h throttle)
+  const updateCheckedRef = React.useRef(false);
+  React.useEffect(() => {
+    if (
+      initialized &&
+      !updateCheckedRef.current &&
+      settings.autoCheckUpdates &&
+      settings.updateFeedUrl.trim().length > 0
+    ) {
+      updateCheckedRef.current = true;
+      void checkForUpdates(false).catch(() => {});
+    }
+  }, [
+    initialized,
+    settings.autoCheckUpdates,
+    settings.updateFeedUrl,
+    checkForUpdates,
+  ]);
 
   // Global Tauri event subscriptions (PubMed download, Batch monitor, Close guard)
   React.useEffect(() => {
@@ -146,6 +168,7 @@ export function App() {
           {activeSection === "settings" && <SettingsPage />}
         </AppShell>
         <OnboardingWizard />
+        <UpdateDialog />
 
         <Dialog open={closeGuardOpen} onOpenChange={setCloseGuardOpen}>
           <DialogContent className="max-w-md">

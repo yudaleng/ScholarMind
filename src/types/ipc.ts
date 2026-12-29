@@ -110,6 +110,9 @@ export interface AppSettings {
   theme: ThemePreference;
   language: AppLanguage;
   onboardingCompleted: boolean;
+  autoCheckUpdates: boolean;
+  updateFeedUrl: string;
+  lastUpdateCheckAt: number | null;
 }
 
 export interface UpdateAppSettingsInput {
@@ -126,6 +129,8 @@ export interface UpdateAppSettingsInput {
   theme?: ThemePreference;
   language?: AppLanguage;
   onboardingCompleted?: boolean;
+  autoCheckUpdates?: boolean;
+  updateFeedUrl?: string;
 }
 
 export interface TemplateField {
@@ -708,4 +713,38 @@ export interface BackupImportResult {
   importedAnalysisResults: number;
   importedProjectPapers: number;
   importedJournalMetrics: number;
+}
+
+// ── M5: In-App Update Check & Runtime Info Types ──────────────────────────
+
+export interface AppRuntimeInfo {
+  appVersion: string;
+  os: string;
+  arch: string;
+  appDataDir: string;
+  logDir: string;
+  autoCheckUpdates: boolean;
+  updateFeedUrl: string;
+  lastUpdateCheckAt: number | null;
+}
+
+export type UpdateCheckStatus =
+  | "unconfigured"
+  | "up_to_date"
+  | "update_available"
+  | "throttled"
+  | "error";
+
+export interface UpdateCheckResult {
+  status: UpdateCheckStatus | string;
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  publishedAt: string | null;
+  downloadUrl: string | null;
+  releasePageUrl: string | null;
+  matchedAssetName: string | null;
+  checkedAt: number | null;
+  message: string;
 }

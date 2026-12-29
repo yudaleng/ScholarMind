@@ -6,6 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type {
   AnalysisDetailDto,
+  AppRuntimeInfo,
   AppSettings,
   BackupArchivePreview,
   BackupExportResult,
@@ -50,6 +51,7 @@ import type {
   TemplateDto,
   TemplatePromptPreview,
   UpdateAppSettingsInput,
+  UpdateCheckResult,
   UpdateProjectInput,
   UpdateScreeningInput,
   VaultProtectionMode,
@@ -403,6 +405,12 @@ export const api = {
 
   importBackupArchive: (archivePath: string) =>
     invoke<BackupImportResult>("import_backup_archive", { archivePath }),
+
+  // ── M5: In-App Update Check & Runtime Info ──────────────────────────────
+  getAppRuntimeInfo: () => invoke<AppRuntimeInfo>("get_app_runtime_info"),
+
+  checkAppUpdate: (force = false) =>
+    invoke<UpdateCheckResult>("check_app_update", { force }),
 
   chooseExportSavePath: async (
     format: ExportFormat,
