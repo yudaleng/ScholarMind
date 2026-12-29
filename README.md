@@ -96,6 +96,12 @@ npm run tauri build -- --bundles app
 
 - 目标产物：`src-tauri/target/release/bundle/macos/ScholarMind.app` 与 `src-tauri/target/release/bundle/dmg/ScholarMind_1.0.0_*.dmg`
 - 最低支持系统：`macOS 12.0+`
+- 如需为未配置 Apple 商业证书的 `.app` 生成通过 `codesign --verify --deep --strict` 校验的整包 ad-hoc 签名：
+
+```bash
+codesign --force --deep --sign - src-tauri/target/release/bundle/macos/ScholarMind.app
+codesign --verify --deep --strict --verbose=4 src-tauri/target/release/bundle/macos/ScholarMind.app
+```
 
 #### macOS 未签名安装包首次打开指引
 
@@ -114,7 +120,7 @@ xattr -cr /Applications/ScholarMind.app
 npm run tauri build
 ```
 
-- 已在 `src-tauri/tauri.conf.json` 中显式配置 `"webviewInstallMode": { "type": "skip" }`，避免安装包体积暴涨或离线安装器卡死。
+- 已在 `src-tauri/tauri.conf.json` 中配置 `"webviewInstallMode": { "type": "downloadBootstrapper" }`，既保持安装包轻量（十余 MB，不捆绑 ~150MB 固定版 WebView2），又能在缺少 WebView2 Runtime 的 Windows 10 电脑上自动引导下载安装。
 - **WebView2 运行时说明**：Windows 11 及绝大多数已更新的 Windows 10 电脑默认自带 Microsoft Edge WebView2 Runtime。若在精简版/离线 Windows 10 电脑上启动提示缺少 WebView2，请从微软官方下载并安装 **Evergreen Standalone Installer (x64)**：
   <https://developer.microsoft.com/en-us/microsoft-edge/webview2/>
 
