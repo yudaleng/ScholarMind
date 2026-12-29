@@ -176,6 +176,8 @@ pub fn save_paper_analysis_edits(
             let new_aid = new_id();
             let final_title_zh = title_zh_patch.flatten();
             let final_abstract_zh = abstract_zh_patch.flatten();
+            // H1: Save manual edits on an unanalyzed paper as `manual_only` (NEVER `succeeded`),
+            // so batch AI analysis still runs this paper and cross-project cache never picks it up.
             tx.execute(
                 r#"
                 INSERT INTO analysis_results (
@@ -186,7 +188,7 @@ pub fn save_paper_analysis_edits(
                     prompt_tokens, completion_tokens, estimated_cost_usd,
                     created_at, updated_at, deleted_at
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, 'manual', 'manual', 'succeeded', 0, NULL, NULL, ?6, ?7, ?8, 0, 0, 0.0, ?9, ?9, NULL)
+                VALUES (?1, ?2, ?3, ?4, ?5, 'manual', 'manual', 'manual_only', 0, NULL, NULL, ?6, ?7, ?8, 0, 0, 0.0, ?9, ?9, NULL)
                 "#,
                 params![
                     new_aid,
@@ -213,7 +215,7 @@ pub fn save_paper_analysis_edits(
                            status, attempts, raw_response, structured_json, edited_json,
                            title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
                            prompt_tokens, completion_tokens, estimated_cost_usd,
-                           error_code, error_message
+                           cost_currency, error_code, error_message
                     FROM analysis_results
                     WHERE id = ?1 AND deleted_at IS NULL
                     "#,
@@ -239,24 +241,32 @@ pub fn save_paper_analysis_edits(
                             r.get::<_, f64>(16)?,
                             r.get::<_, Option<String>>(17)?,
                             r.get::<_, Option<String>>(18)?,
+                            r.get::<_, Option<String>>(19)?,
                         ))
                     },
                 )
                 .optional()?
                 .ok_or_else(|| AppError::NotFound("关联的 AI 分析记录不存在".into()))?;
 
-            let final_edited_json = edited_str.or(src.9);
+            let is_shared_or_foreign =
+                reused_flag || src.0.as_deref() != Some(project_id);
+
+            // H2: When cloning a cross-project reused row, NEVER inherit source project's private `edited_*`!
+            let final_edited_json = if is_shared_or_foreign {
+                edited_str
+            } else {
+                edited_str.or(src.9)
+            };
             let final_edited_title_zh = match title_zh_patch {
                 Some(v) => v,
+                None if is_shared_or_foreign => None,
                 None => src.12,
             };
             let final_edited_abstract_zh = match abstract_zh_patch {
                 Some(v) => v,
+                None if is_shared_or_foreign => None,
                 None => src.13,
             };
-
-            let is_shared_or_foreign =
-                reused_flag || src.0.as_deref() != Some(project_id);
 
             if is_shared_or_foreign {
                 // Copy-on-Write clone for current project!
@@ -268,10 +278,10 @@ pub fn save_paper_analysis_edits(
                         provider_id, model_id, status, attempts,
                         raw_response, structured_json, edited_json,
                         title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
-                        prompt_tokens, completion_tokens, estimated_cost_usd,
+                        prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency,
                         error_code, error_message, created_at, updated_at, deleted_at
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?22, NULL)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23, NULL)
                     "#,
                     params![
                         cloned_aid,
@@ -295,6 +305,7 @@ pub fn save_paper_analysis_edits(
                         src.16,
                         src.17,
                         src.18,
+                        src.19,
                         now,
                     ],
                 )?;
@@ -342,31 +353,64 @@ pub fn reset_paper_analysis_edits(
     let now = now_ms();
     let tx = conn.transaction()?;
 
-    let active_aid: Option<String> = tx
+    let pp_row: Option<(String, Option<String>, bool)> = tx
         .query_row(
-            "SELECT active_analysis_id FROM project_papers WHERE project_id = ?1 AND paper_id = ?2 AND deleted_at IS NULL",
+            "SELECT id, active_analysis_id, reused_from_cache FROM project_papers WHERE project_id = ?1 AND paper_id = ?2 AND deleted_at IS NULL",
             params![project_id, paper_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
 
-    if let Some(aid) = active_aid {
-        tx.execute(
-            r#"
-            UPDATE analysis_results
-            SET edited_json = NULL,
-                edited_title_zh = NULL,
-                edited_abstract_zh = NULL,
-                updated_at = ?2
-            WHERE id = ?1 AND project_id = ?3
-            "#,
-            params![aid, now, project_id],
-        )?;
-        tx.execute(
-            "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
-            params![project_id, now],
-        )?;
+    if let Some((pp_id, Some(aid), reused_flag)) = pp_row {
+        let meta: Option<(Option<String>, String, Option<String>)> = tx
+            .query_row(
+                "SELECT project_id, status, provider_id FROM analysis_results WHERE id = ?1 AND deleted_at IS NULL",
+                params![aid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        if let Some((row_proj_id, status, provider_id)) = meta {
+            let is_owned = !reused_flag && row_proj_id.as_deref() == Some(project_id);
+            // H2: Never mutate a cross-project reused row; safely return AI originals.
+            if is_owned {
+                if status == "manual_only" || provider_id.as_deref() == Some("manual") {
+                    // H1: Unbind and soft-delete empty manual_only row so zero zombie rows remain.
+                    tx.execute(
+                        r#"
+                        UPDATE analysis_results
+                        SET edited_json = NULL,
+                            edited_title_zh = NULL,
+                            edited_abstract_zh = NULL,
+                            deleted_at = ?2,
+                            updated_at = ?2
+                        WHERE id = ?1 AND project_id = ?3
+                        "#,
+                        params![aid, now, project_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE project_papers SET active_analysis_id = NULL, reused_from_cache = 0, updated_at = ?2 WHERE id = ?1",
+                        params![pp_id, now],
+                    )?;
+                } else {
+                    tx.execute(
+                        r#"
+                        UPDATE analysis_results
+                        SET edited_json = NULL,
+                            edited_title_zh = NULL,
+                            edited_abstract_zh = NULL,
+                            updated_at = ?2
+                        WHERE id = ?1 AND project_id = ?3
+                        "#,
+                        params![aid, now, project_id],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+                    params![project_id, now],
+                )?;
+            }
+        }
     }
 
     tx.commit()?;
@@ -493,7 +537,8 @@ pub fn query_hydrated_project_papers(
             ar.abstract_zh,
             ar.edited_title_zh,
             ar.edited_abstract_zh,
-            pp.created_at
+            pp.created_at,
+            ar.project_id
         FROM project_papers pp
         INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
         LEFT JOIN analysis_results ar ON ar.id = pp.active_analysis_id AND ar.deleted_at IS NULL
@@ -509,11 +554,18 @@ pub fn query_hydrated_project_papers(
         let raw_status: Option<String> = r.get(17)?;
         let raw_response: Option<String> = r.get(18)?;
         let structured_str: Option<String> = r.get(19)?;
-        let edited_str: Option<String> = r.get(20)?;
+        let raw_edited_str: Option<String> = r.get(20)?;
         let ai_title_zh: Option<String> = r.get(21)?;
         let ai_abstract_zh: Option<String> = r.get(22)?;
-        let edited_title_zh: Option<String> = r.get(23)?;
-        let edited_abstract_zh: Option<String> = r.get(24)?;
+        let raw_edited_title_zh: Option<String> = r.get(23)?;
+        let raw_edited_abstract_zh: Option<String> = r.get(24)?;
+        let ar_project_id: Option<String> = r.get(26)?;
+
+        // H2: Cross-project reused records NEVER expose source project's private manual edits.
+        let is_foreign = reused_from_cache || ar_project_id.as_deref() != Some(project_id);
+        let edited_str = if is_foreign { None } else { raw_edited_str };
+        let edited_title_zh = if is_foreign { None } else { raw_edited_title_zh };
+        let edited_abstract_zh = if is_foreign { None } else { raw_edited_abstract_zh };
 
         let analysis_status = match raw_status.as_deref() {
             Some("succeeded") if reused_from_cache => "reused_cache".to_string(),
@@ -1151,5 +1203,223 @@ mod tests {
         assert!(reset_b.edited_abstract_zh.is_none());
         assert_eq!(reset_b.title_zh.as_deref(), Some("AI原始中文标题"));
         assert_eq!(reset_b.abstract_zh.as_deref(), Some("AI原始中文摘要"));
+    }
+
+    #[test]
+    fn h1_manual_edit_on_unanalyzed_paper_uses_manual_only_and_reset_cleans_zombie_row() {
+        let mut conn = setup_conn();
+        let proj_a = projects::create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "Manual Only Project A".into(),
+                source_mode: Some("local_import".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let proj_b = projects::create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "Manual Only Project B".into(),
+                source_mode: Some("local_import".into()),
+                template_id: proj_a.template_id.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let paper = PaperCandidate {
+            pmid: Some("91001".into()),
+            doi: Some("10.1000/h1-manual".into()),
+            title: "Unanalyzed Paper".into(),
+            authors: vec!["Chen, Lin".into()],
+            journal_full: Some("Nature".into()),
+            journal_abbr: None,
+            publication_year: Some(2025),
+            keywords: vec![],
+            abstract_text: Some("Original abstract.".into()),
+            extra_fields: Default::default(),
+            raw_record: None,
+            source_type: "pubmed".into(),
+            source_file: None,
+        };
+
+        ingest_papers_batch(&mut conn, &proj_a.id, vec![paper.clone()]).unwrap();
+        let paper_id = projects::list_project_papers(&conn, &proj_a.id, Default::default())
+            .unwrap()[0]
+            .paper_id
+            .clone();
+
+        // Save manual translation before AI analysis -> must write status='manual_only'
+        let manual = save_paper_analysis_edits(
+            &mut conn,
+            &proj_a.id,
+            &paper_id,
+            Some(json!({ "core_conclusion": "我的手填笔记" })),
+            Some("我的手填中文标题".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(manual.status, "manual_only");
+        assert_eq!(manual.provider_id.as_deref(), Some("manual"));
+        assert_eq!(manual.model_id, "manual");
+        assert!(manual.has_manual_edits);
+
+        // Project summary must NOT count manual_only as AI-analyzed
+        let sum_a = projects::get_project_summary(&conn, &proj_a.id).unwrap();
+        assert_eq!(sum_a.analyzed_count, 0);
+        assert_eq!(sum_a.translated_count, 1);
+
+        // Project B importing the exact same paper must NOT reuse Project A's manual_only row!
+        let stats_b = ingest_papers_batch(&mut conn, &proj_b.id, vec![paper]).unwrap();
+        assert_eq!(stats_b.reused_cache, 0);
+        assert!(get_paper_analysis_detail(&conn, &proj_b.id, &paper_id)
+            .unwrap()
+            .is_none());
+
+        // Resetting edits on a manual_only row must unbind active_analysis_id and remove zombie row!
+        let after_reset = reset_paper_analysis_edits(&mut conn, &proj_a.id, &paper_id).unwrap();
+        assert!(after_reset.is_none());
+        let pp_active: Option<String> = conn
+            .query_row(
+                "SELECT active_analysis_id FROM project_papers WHERE project_id = ?1 AND paper_id = ?2",
+                params![proj_a.id, paper_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(pp_active.is_none());
+    }
+
+    #[test]
+    fn h2_cross_project_cache_never_leaks_source_edits_and_reset_is_isolated() {
+        let mut conn = setup_conn();
+        let proj_a = projects::create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "H2 Source A".into(),
+                source_mode: Some("local_import".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let proj_b = projects::create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "H2 Target B".into(),
+                source_mode: Some("local_import".into()),
+                template_id: proj_a.template_id.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let paper = PaperCandidate {
+            pmid: Some("92001".into()),
+            doi: Some("10.1000/h2-isolation".into()),
+            title: "Cross-Project Isolation Paper".into(),
+            authors: vec!["Wang, Bo".into()],
+            journal_full: Some("Science".into()),
+            journal_abbr: None,
+            publication_year: Some(2025),
+            keywords: vec![],
+            abstract_text: Some("Original abstract.".into()),
+            extra_fields: Default::default(),
+            raw_record: None,
+            source_type: "wos".into(),
+            source_file: None,
+        };
+
+        ingest_papers_batch(&mut conn, &proj_a.id, vec![paper.clone()]).unwrap();
+        let paper_id = projects::list_project_papers(&conn, &proj_a.id, Default::default())
+            .unwrap()[0]
+            .paper_id
+            .clone();
+
+        // Project A has succeeded AI output + private manual edits in Project A
+        let aid_a = new_id();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, provider_id, model_id, status, attempts, structured_json, title_zh, abstract_zh, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'prov-1', 'm1', 'succeeded', 1, '{\"core_conclusion\":\"AI原始结论\"}', 'AI原始标题', 'AI原始摘要', ?6, ?6)",
+            params![
+                aid_a,
+                paper_id,
+                proj_a.id,
+                proj_a.template_id.as_deref().unwrap(),
+                proj_a.template_version.unwrap(),
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE project_papers SET active_analysis_id = ?2 WHERE project_id = ?1 AND paper_id = ?3",
+            params![proj_a.id, aid_a, paper_id],
+        )
+        .unwrap();
+        save_paper_analysis_edits(
+            &mut conn,
+            &proj_a.id,
+            &paper_id,
+            Some(json!({ "core_conclusion": "项目A机密人工修订" })),
+            Some("项目A机密标题译文".into()),
+            Some("项目A机密摘要译文".into()),
+        )
+        .unwrap();
+
+        // Project B imports the same paper -> reuses Project A's AI cache
+        let stats_b = ingest_papers_batch(&mut conn, &proj_b.id, vec![paper]).unwrap();
+        assert_eq!(stats_b.reused_cache, 1);
+
+        // 1. Project B detail MUST only expose AI originals, with has_manual_edits == false!
+        let detail_b = get_paper_analysis_detail(&conn, &proj_b.id, &paper_id)
+            .unwrap()
+            .unwrap();
+        assert!(!detail_b.has_manual_edits);
+        assert!(detail_b.edited_json.is_none());
+        assert!(detail_b.edited_title_zh.is_none());
+        assert!(detail_b.edited_abstract_zh.is_none());
+        assert_eq!(detail_b.title_zh.as_deref(), Some("AI原始标题"));
+        assert_eq!(detail_b.abstract_zh.as_deref(), Some("AI原始摘要"));
+
+        // 2. Project B review table MUST only expose AI originals, with is_edited == false!
+        let rows_b = list_review_papers(&conn, &proj_b.id, &ProjectPaperFilter::default()).unwrap();
+        assert_eq!(rows_b.len(), 1);
+        assert!(!rows_b[0].is_edited);
+        assert_eq!(
+            rows_b[0].effective_fields.get("core_conclusion").map(String::as_str),
+            Some("AI原始结论")
+        );
+        assert_eq!(rows_b[0].title_zh.as_deref(), Some("AI原始标题"));
+
+        // 3. Resetting in Project B while still reusing Project A's row MUST NOT mutate Project A!
+        let reset_b = reset_paper_analysis_edits(&mut conn, &proj_b.id, &paper_id)
+            .unwrap()
+            .unwrap();
+        assert!(!reset_b.has_manual_edits);
+        assert_eq!(reset_b.title_zh.as_deref(), Some("AI原始标题"));
+
+        let detail_a_still_intact = get_paper_analysis_detail(&conn, &proj_a.id, &paper_id)
+            .unwrap()
+            .unwrap();
+        assert!(detail_a_still_intact.has_manual_edits);
+        assert_eq!(
+            detail_a_still_intact.edited_title_zh.as_deref(),
+            Some("项目A机密标题译文")
+        );
+
+        // 4. Partial CoW save in Project B (only editing title_zh) MUST NOT inherit Project A's edited_json!
+        let partial_b = save_paper_analysis_edits(
+            &mut conn,
+            &proj_b.id,
+            &paper_id,
+            None,
+            Some("项目B专属标题".into()),
+            None,
+        )
+        .unwrap();
+        assert_ne!(partial_b.id, aid_a);
+        assert!(partial_b.edited_json.is_none());
+        assert!(partial_b.edited_abstract_zh.is_none());
+        assert_eq!(partial_b.edited_title_zh.as_deref(), Some("项目B专属标题"));
     }
 }

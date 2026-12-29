@@ -17,10 +17,10 @@ use crate::llm::client::{
 };
 use crate::llm::presets::{builtin_presets, preset_requires_api_key, siliconflow_reference_pricing};
 use crate::models::{
-    AppSettings, BootstrapState, DiagnosticsReport, EasyScholarTestResult, FetchModelsResult,
-    PingResult, ProviderDiagnosticSummary, ProviderDto, ProviderRecord, SaveProviderInput,
-    SecretBackendPreference, SecretBackendStatus, TemplateDto, UpdateAppSettingsInput,
-    VaultProtectionMode,
+    AppSettings, BootstrapState, DashboardSummaryDto, DiagnosticsReport, EasyScholarTestResult,
+    FetchModelsResult, PingResult, ProviderDiagnosticSummary, ProviderDto, ProviderRecord,
+    SaveProviderInput, SecretBackendPreference, SecretBackendStatus, TemplateDto,
+    UpdateAppSettingsInput, VaultProtectionMode,
 };
 use crate::secrets::{provider_secret_name, EASYSCHOLAR_SECRET_KEY, PUBMED_API_KEY_SECRET};
 use crate::state::AppState;
@@ -208,6 +208,7 @@ pub async fn fetch_provider_models(
         .run(move |conn| repo::get_provider(conn, &id_for_db))
         .await?
         .ok_or_else(|| AppError::NotFound("未找到指定的接入商配置".into()))?;
+    repo::ensure_provider_enabled(&provider, "拉取可用模型列表")?;
 
     let api_key = state
         .secrets
@@ -244,6 +245,7 @@ pub async fn ping_provider_model(
         .run(move |conn| repo::get_provider(conn, &id_for_db))
         .await?
         .ok_or_else(|| AppError::NotFound("未找到指定的接入商配置".into()))?;
+    repo::ensure_provider_enabled(&provider, "执行模型连通测试")?;
 
     let api_key = state
         .secrets
@@ -318,6 +320,7 @@ pub async fn update_app_settings(
         default_download_limit: input.default_download_limit,
         disable_thinking_for_reasoning_models: input.disable_thinking_for_reasoning_models,
         include_translation_in_analysis: input.include_translation_in_analysis,
+        enable_screening_mode: input.enable_screening_mode,
         theme: input.theme,
         language: input.language,
         onboarding_completed: input.onboarding_completed,
@@ -472,6 +475,82 @@ pub async fn export_diagnostics(
     Ok(report)
 }
 
+/// Dashboard global aggregation helper (directly testable without Tauri `State`).
+pub async fn build_dashboard_summary(state: &AppState) -> AppResult<DashboardSummaryDto> {
+    let now = crate::db::now_ms();
+    let (total_unique_papers, total_cached_journals, total_cache_reused_analyses, recent_projects) =
+        state
+            .db
+            .run(move |conn| {
+                let total_unique_papers: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM papers WHERE deleted_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let total_cached_journals: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM journal_metrics_cache WHERE expires_at > ?1",
+                    rusqlite::params![now],
+                    |r| r.get(0),
+                )?;
+                let total_cache_reused_analyses: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM project_papers WHERE reused_from_cache = 1 AND deleted_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let recent_projects = crate::projects::list_projects(conn)?;
+                Ok((
+                    total_unique_papers,
+                    total_cached_journals,
+                    total_cache_reused_analyses,
+                    recent_projects,
+                ))
+            })
+            .await?;
+
+    let mut active_batch_ids: Vec<String> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for pid in state.batch_runtime.active_project_ids() {
+        if seen_ids.insert(pid.clone()) {
+            active_batch_ids.push(pid);
+        }
+    }
+    for proj in &recent_projects {
+        if (proj.status == "running" || proj.status == "paused") && seen_ids.insert(proj.id.clone())
+        {
+            active_batch_ids.push(proj.id.clone());
+        }
+    }
+
+    let mut active_batches = Vec::with_capacity(active_batch_ids.len());
+    for pid in active_batch_ids {
+        if let Ok(snap) =
+            crate::batch::build_db_snapshot(&state.db, &state.batch_runtime, &pid).await
+        {
+            active_batches.push(snap);
+        }
+    }
+
+    let active_downloads = state
+        .active_downloads
+        .lock()
+        .map(|g| g.values().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+
+    Ok(DashboardSummaryDto {
+        total_unique_papers,
+        total_cached_journals,
+        total_cache_reused_analyses,
+        active_batches,
+        active_downloads,
+        recent_projects,
+    })
+}
+
+#[tauri::command]
+pub async fn get_dashboard_summary(state: State<'_, AppState>) -> AppResult<DashboardSummaryDto> {
+    build_dashboard_summary(state.inner()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +571,7 @@ mod tests {
             ncbi_limiter: crate::pubmed::NcbiRateLimiter::new(),
             easyscholar_limiter: crate::easyscholar::EasyScholarRateLimiter::new(),
             download_tokens: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            active_downloads: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             batch_runtime: crate::batch::BatchRuntimeRegistry::new(),
             app_data_dir: dir.path().to_path_buf(),
             log_dir: dir.path().join("logs"),
@@ -550,6 +630,7 @@ mod tests {
                         default_download_limit: None,
                         disable_thinking_for_reasoning_models: None,
                         include_translation_in_analysis: None,
+                        enable_screening_mode: None,
                         theme: None,
                         language: None,
                         onboarding_completed: None,
@@ -584,5 +665,147 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn dashboard_summary_active_downloads_and_h4_status_restoration() {
+        // H4: verify post-download status helper never fabricates an AI batch pause
+        assert_eq!(
+            m2::resolve_post_download_project_status("idle", None),
+            ("idle".to_string(), None)
+        );
+        assert_eq!(
+            m2::resolve_post_download_project_status("paused", Some("user_cancelled_download")),
+            ("idle".to_string(), None)
+        );
+        assert_eq!(
+            m2::resolve_post_download_project_status("paused", Some("user_paused")),
+            ("paused".to_string(), Some("user_paused".to_string()))
+        );
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let secrets = SecretManager::new_vault_only_for_test(dir.path().to_path_buf()).unwrap();
+        let state = AppState {
+            db: db.clone(),
+            secrets,
+            http_client: build_http_client().unwrap(),
+            ncbi_limiter: crate::pubmed::NcbiRateLimiter::new(),
+            easyscholar_limiter: crate::easyscholar::EasyScholarRateLimiter::new(),
+            download_tokens: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            active_downloads: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            batch_runtime: crate::batch::BatchRuntimeRegistry::new(),
+            app_data_dir: dir.path().to_path_buf(),
+            log_dir: dir.path().join("logs"),
+        };
+
+        // Populate 2 projects sharing 1 paper (1 reused cache), 1 active journal cache + 1 expired, 1 paused batch, 1 active download
+        let (p1_id, p2_id) = state
+            .db
+            .run(|conn| {
+                let p1 = crate::projects::create_project(
+                    conn,
+                    crate::models::CreateProjectInput {
+                        name: "Dashboard P1".into(),
+                        source_mode: Some("pubmed_online".into()),
+                        ..Default::default()
+                    },
+                )?;
+                let p2 = crate::projects::create_project(
+                    conn,
+                    crate::models::CreateProjectInput {
+                        name: "Dashboard P2".into(),
+                        source_mode: Some("local_import".into()),
+                        template_id: p1.template_id.clone(),
+                        ..Default::default()
+                    },
+                )?;
+
+                let paper = crate::models::PaperCandidate {
+                    pmid: Some("70001".into()),
+                    doi: Some("10.1000/dash-1".into()),
+                    title: "Dashboard Paper".into(),
+                    authors: vec!["Alice".into()],
+                    journal_full: Some("Nature".into()),
+                    journal_abbr: None,
+                    publication_year: Some(2025),
+                    keywords: vec![],
+                    abstract_text: Some("Abs".into()),
+                    extra_fields: Default::default(),
+                    raw_record: None,
+                    source_type: "pubmed_online".into(),
+                    source_file: None,
+                };
+                crate::dedup::ingest_papers_batch(conn, &p1.id, vec![paper.clone()])?;
+                let paper_id = crate::projects::list_project_papers(conn, &p1.id, Default::default())?[0]
+                    .paper_id
+                    .clone();
+                let aid = crate::db::new_id();
+                let now = crate::db::now_ms();
+                conn.execute(
+                    "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, provider_id, model_id, status, attempts, title_zh, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'prov-1', 'm1', 'succeeded', 1, '仪表盘中文标题', ?6, ?6)",
+                    rusqlite::params![aid, paper_id, p1.id, p1.template_id.as_deref().unwrap(), p1.template_version.unwrap(), now],
+                )?;
+                conn.execute(
+                    "UPDATE project_papers SET active_analysis_id = ?2 WHERE project_id = ?1 AND paper_id = ?3",
+                    rusqlite::params![p1.id, aid, paper_id],
+                )?;
+                // Ingest into P2 -> cross-project cache hit!
+                crate::dedup::ingest_papers_batch(conn, &p2.id, vec![paper])?;
+                // Mark P2 as paused AI batch
+                conn.execute(
+                    "UPDATE projects SET status = 'paused', pause_reason = 'user_paused' WHERE id = ?1",
+                    rusqlite::params![p2.id],
+                )?;
+
+                // Add 1 valid cached journal + 1 expired cached journal
+                let valid_j = crate::easyscholar::parse_easyscholar_response(
+                    "Nature",
+                    &serde_json::json!({"code":200,"data":{"officialRank":{"all":{"sciif":"50.5"}}}}),
+                )?;
+                crate::easyscholar::save_cached_journal_metrics(conn, &valid_j)?;
+                let exp_j = crate::easyscholar::parse_easyscholar_response(
+                    "Expired Journal",
+                    &serde_json::json!({"code":200,"data":{"officialRank":{"all":{"sciif":"1.0"}}}}),
+                )?;
+                crate::easyscholar::save_cached_journal_metrics(conn, &exp_j)?;
+                conn.execute(
+                    "UPDATE journal_metrics_cache SET expires_at = 1 WHERE journal_norm = 'expired journal'",
+                    [],
+                )?;
+
+                Ok((p1.id, p2.id))
+            })
+            .await
+            .unwrap();
+
+        // H5: Simulate an active PubMed download snapshot
+        state.active_downloads.lock().unwrap().insert(
+            p1_id.clone(),
+            crate::models::PubMedDownloadProgressEvent {
+                project_id: p1_id.clone(),
+                fetched: 40,
+                target: 100,
+                inserted_new: 35,
+                deduplicated_merged: 5,
+                reused_cache: 0,
+                status: "running".into(),
+                message: "已拉取 40/100 篇".into(),
+            },
+        );
+        assert_eq!(m2::snapshot_active_downloads(&state).len(), 1);
+
+        let dash = build_dashboard_summary(&state).await.unwrap();
+        assert_eq!(dash.total_unique_papers, 1);
+        assert_eq!(dash.total_cached_journals, 1); // expired journal excluded!
+        assert_eq!(dash.total_cache_reused_analyses, 1);
+        assert_eq!(dash.active_downloads.len(), 1);
+        assert_eq!(dash.active_downloads[0].fetched, 40);
+        assert_eq!(dash.active_batches.len(), 1);
+        assert_eq!(dash.active_batches[0].project_id, p2_id);
+        assert_eq!(dash.recent_projects.len(), 2);
+        let p1_sum = dash.recent_projects.iter().find(|p| p.id == p1_id).unwrap();
+        assert_eq!(p1_sum.translated_count, 1);
     }
 }

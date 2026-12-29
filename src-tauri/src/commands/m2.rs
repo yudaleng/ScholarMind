@@ -15,8 +15,8 @@ use crate::models::{
 };
 use crate::projects;
 use crate::pubmed::{
-    fetch_pubmed_xml_batch, generate_pubmed_query_via_llm, search_pubmed_count as run_esearch,
-    EfetchBatchParams, EFETCH_BATCH_SIZE,
+    fetch_pubmed_xml_batch, generate_pubmed_query_via_llm, is_webenv_expiry_error,
+    search_pubmed_count as run_esearch, EfetchBatchParams, EFETCH_BATCH_SIZE,
 };
 use crate::secrets::{provider_secret_name, PUBMED_API_KEY_SECRET};
 use crate::state::AppState;
@@ -72,6 +72,9 @@ pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> A
         if let Some(tok) = tokens.remove(&project_id) {
             tok.cancel();
         }
+    }
+    if let Ok(mut active) = state.active_downloads.lock() {
+        active.remove(&project_id);
     }
     let _ = state
         .batch_runtime
@@ -156,6 +159,7 @@ pub async fn generate_pubmed_query(
         .ok_or_else(|| {
             AppError::NotFound("检索式生成槽位绑定的接入商不存在，请前往设置重新选定".into())
         })?;
+    repo::ensure_provider_enabled(&provider, "生成 PubMed 检索式")?;
 
     let api_key = state
         .secrets
@@ -208,6 +212,23 @@ pub async fn search_pubmed_count(
     .await
 }
 
+/// H5: Lists all currently active PubMed download snapshots so the UI can restore progress
+/// bars and cancel buttons seamlessly after switching views or remounting.
+pub fn snapshot_active_downloads(state: &AppState) -> Vec<PubMedDownloadProgressEvent> {
+    state
+        .active_downloads
+        .lock()
+        .map(|g| g.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn list_active_downloads(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<PubMedDownloadProgressEvent>> {
+    Ok(snapshot_active_downloads(state.inner()))
+}
+
 #[tauri::command]
 pub async fn cancel_pubmed_download(
     state: State<'_, AppState>,
@@ -225,6 +246,31 @@ pub async fn cancel_pubmed_download(
     }
 }
 
+/// H4: Determines the project status to restore after a PubMed download finishes, cancels,
+/// or fails — preserving a prior AI batch pause if one existed, otherwise cleanly resetting
+/// to `idle` with `pause_reason = NULL` (NEVER impersonating a paused AI batch run).
+pub fn resolve_post_download_project_status(
+    prev_status: &str,
+    prev_pause_reason: Option<&str>,
+) -> (String, Option<String>) {
+    let is_prior_ai_pause = prev_status == "paused"
+        && !matches!(
+            prev_pause_reason,
+            None | Some("user_cancelled_download") | Some("app_restarted_during_download")
+        );
+    if is_prior_ai_pause {
+        ("paused".to_string(), prev_pause_reason.map(str::to_string))
+    } else {
+        ("idle".to_string(), None)
+    }
+}
+
+fn update_active_download_snapshot(state: &AppState, event: &PubMedDownloadProgressEvent) {
+    if let Ok(mut guard) = state.active_downloads.lock() {
+        guard.insert(event.project_id.clone(), event.clone());
+    }
+}
+
 #[tauri::command]
 pub async fn download_pubmed_papers(
     app: AppHandle,
@@ -238,9 +284,9 @@ pub async fn download_pubmed_papers(
     }
     let limit = request.limit.clamp(1, 5000) as usize;
 
-    // Verify project exists
+    // Verify project exists & capture prior status for H4 restoration
     let pid_check = project_id.clone();
-    state
+    let prior_project = state
         .db
         .run(move |conn| projects::get_project_summary(conn, &pid_check))
         .await?;
@@ -272,10 +318,27 @@ pub async fn download_pubmed_papers(
         guard.insert(project_id.clone(), token.clone());
     }
 
+    // H5: Record initial active download snapshot immediately
+    update_active_download_snapshot(
+        &state,
+        &PubMedDownloadProgressEvent {
+            project_id: project_id.clone(),
+            fetched: 0,
+            target: limit,
+            inserted_new: 0,
+            deduplicated_merged: 0,
+            reused_cache: 0,
+            status: "running".into(),
+            message: "正在初始化 PubMed 检索会话…".into(),
+        },
+    );
+
     let result = execute_pubmed_download(
         &app,
         &state,
         &project_id,
+        &prior_project.status,
+        prior_project.pause_reason.as_deref(),
         &query,
         request,
         limit,
@@ -286,9 +349,12 @@ pub async fn download_pubmed_papers(
     )
     .await;
 
-    // Always clean up token on exit
+    // Always clean up token and active snapshot on exit
     if let Ok(mut guard) = state.download_tokens.lock() {
         guard.remove(&project_id);
+    }
+    if let Ok(mut active) = state.active_downloads.lock() {
+        active.remove(&project_id);
     }
 
     result
@@ -299,6 +365,8 @@ async fn execute_pubmed_download(
     app: &AppHandle,
     state: &AppState,
     project_id: &str,
+    prior_status: &str,
+    prior_pause_reason: Option<&str>,
     query: &str,
     request: PubMedDownloadRequest,
     limit: usize,
@@ -308,7 +376,7 @@ async fn execute_pubmed_download(
     token: CancellationToken,
 ) -> AppResult<PubMedDownloadSummary> {
     // Obtain WebEnv & query_key if not already supplied
-    let (web_env, query_key, hit_count) = match (
+    let (mut web_env, mut query_key, hit_count) = match (
         request.web_env.filter(|s| !s.trim().is_empty()),
         request.query_key.filter(|s| !s.trim().is_empty()),
         request.hit_count,
@@ -323,6 +391,8 @@ async fn execute_pubmed_download(
     };
 
     let target = (hit_count as usize).min(limit);
+    let (restored_status, restored_pause_reason) =
+        resolve_post_download_project_status(prior_status, prior_pause_reason);
 
     // Mark project as downloading + persist query metadata
     {
@@ -340,7 +410,6 @@ async fn execute_pubmed_download(
                     r#"
                     UPDATE projects
                     SET status = 'downloading',
-                        pause_reason = NULL,
                         query_question = COALESCE(?2, query_question),
                         ai_generated_query = COALESCE(?3, ai_generated_query),
                         executed_query = ?4,
@@ -358,12 +427,14 @@ async fn execute_pubmed_download(
 
     if target == 0 {
         let pid = project_id.to_string();
+        let st = restored_status.clone();
+        let pr = restored_pause_reason.clone();
         state
             .db
             .run(move |conn| {
                 conn.execute(
-                    "UPDATE projects SET status = 'idle', updated_at = ?2 WHERE id = ?1",
-                    params![pid, now_ms()],
+                    "UPDATE projects SET status = ?2, pause_reason = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![pid, st, pr, now_ms()],
                 )?;
                 Ok(())
             })
@@ -394,25 +465,25 @@ async fn execute_pubmed_download(
         return Ok(summary);
     }
 
-    let _ = app.emit(
-        PUBMED_PROGRESS_EVENT,
-        PubMedDownloadProgressEvent {
-            project_id: project_id.to_string(),
-            fetched: 0,
-            target,
-            inserted_new: 0,
-            deduplicated_merged: 0,
-            reused_cache: 0,
-            status: "running".into(),
-            message: format!("开始分片拉取 PubMed 文献（目标 {target} 篇）…"),
-        },
-    );
+    let start_event = PubMedDownloadProgressEvent {
+        project_id: project_id.to_string(),
+        fetched: 0,
+        target,
+        inserted_new: 0,
+        deduplicated_merged: 0,
+        reused_cache: 0,
+        status: "running".into(),
+        message: format!("开始分片拉取 PubMed 文献（目标 {target} 篇）…"),
+    };
+    update_active_download_snapshot(state, &start_event);
+    let _ = app.emit(PUBMED_PROGRESS_EVENT, start_event);
 
     let mut fetched = 0usize;
     let mut inserted_new = 0usize;
     let mut deduplicated_merged = 0usize;
     let mut reused_cache = 0usize;
     let mut cancelled = false;
+    let mut refreshed_webenv = false;
 
     while fetched < target {
         if token.is_cancelled() {
@@ -444,16 +515,108 @@ async fn execute_pubmed_download(
         };
 
         let candidates = match batch_res {
+            Ok(list) if list.is_empty() && !refreshed_webenv && fetched < target => {
+                // L2: Empty efetch while target remains may indicate expired WebEnv -> auto re-run esearch once!
+                refreshed_webenv = true;
+                let refresh_evt = PubMedDownloadProgressEvent {
+                    project_id: project_id.to_string(),
+                    fetched: fetched.min(target),
+                    target,
+                    inserted_new,
+                    deduplicated_merged,
+                    reused_cache,
+                    status: "running".into(),
+                    message: "PubMed 历史会话可能已过期，正在自动重新检索续传…".into(),
+                };
+                update_active_download_snapshot(state, &refresh_evt);
+                let _ = app.emit(PUBMED_PROGRESS_EVENT, refresh_evt);
+
+                if let Ok(refreshed) =
+                    run_esearch(&state.http_client, &state.ncbi_limiter, query, email, tool, ncbi_key)
+                        .await
+                {
+                    if !refreshed.web_env.is_empty() && !refreshed.query_key.is_empty() {
+                        web_env = refreshed.web_env;
+                        query_key = refreshed.query_key;
+                        continue;
+                    }
+                }
+                break;
+            }
             Ok(list) => list,
+            Err(err) if !refreshed_webenv && is_webenv_expiry_error(&err) => {
+                // L2: WebEnv expired error -> automatically re-run esearch once and retry batch!
+                refreshed_webenv = true;
+                let refresh_evt = PubMedDownloadProgressEvent {
+                    project_id: project_id.to_string(),
+                    fetched: fetched.min(target),
+                    target,
+                    inserted_new,
+                    deduplicated_merged,
+                    reused_cache,
+                    status: "running".into(),
+                    message: "PubMed 会话已过期，正在自动重新检索并续传分片…".into(),
+                };
+                update_active_download_snapshot(state, &refresh_evt);
+                let _ = app.emit(PUBMED_PROGRESS_EVENT, refresh_evt);
+
+                match run_esearch(
+                    &state.http_client,
+                    &state.ncbi_limiter,
+                    query,
+                    email,
+                    tool,
+                    ncbi_key,
+                )
+                .await
+                {
+                    Ok(refreshed) if !refreshed.web_env.is_empty() && !refreshed.query_key.is_empty() => {
+                        web_env = refreshed.web_env;
+                        query_key = refreshed.query_key;
+                        continue;
+                    }
+                    _ => {
+                        let pid = project_id.to_string();
+                        let st = restored_status.clone();
+                        let pr = restored_pause_reason.clone();
+                        let _ = state
+                            .db
+                            .run(move |conn| {
+                                conn.execute(
+                                    "UPDATE projects SET status = ?2, pause_reason = ?3, updated_at = ?4 WHERE id = ?1",
+                                    params![pid, st, pr, now_ms()],
+                                )?;
+                                Ok(())
+                            })
+                            .await;
+                        let _ = app.emit(
+                            PUBMED_PROGRESS_EVENT,
+                            PubMedDownloadProgressEvent {
+                                project_id: project_id.to_string(),
+                                fetched,
+                                target,
+                                inserted_new,
+                                deduplicated_merged,
+                                reused_cache,
+                                status: "failed".into(),
+                                message: format!("下载中断（已保留 {fetched} 篇）：{err}"),
+                            },
+                        );
+                        return Err(err);
+                    }
+                }
+            }
             Err(err) => {
+                // H4: Restore prior non-download status (`idle` unless an AI batch was already paused)
                 let pid = project_id.to_string();
-                let reason = err.to_string();
+                let st = restored_status.clone();
+                let pr = restored_pause_reason.clone();
                 let _ = state
                     .db
                     .run(move |conn| {
                         conn.execute(
-                            "UPDATE projects SET status = 'paused', pause_reason = ?2, updated_at = ?3 WHERE id = ?1",
-                            params![pid, reason, now_ms()],
+                            "UPDATE projects SET status = ?2, pause_reason = ?3, updated_at = ?4 WHERE id = ?1",
+                            params![pid, st, pr, now_ms()],
                         )?;
                         Ok(())
                     })
@@ -495,34 +658,35 @@ async fn execute_pubmed_download(
         deduplicated_merged += stats.deduplicated_merged;
         reused_cache += stats.reused_cache;
 
-        let _ = app.emit(
-            PUBMED_PROGRESS_EVENT,
-            PubMedDownloadProgressEvent {
-                project_id: project_id.to_string(),
-                fetched: fetched.min(target),
+        let progress_evt = PubMedDownloadProgressEvent {
+            project_id: project_id.to_string(),
+            fetched: fetched.min(target),
+            target,
+            inserted_new,
+            deduplicated_merged,
+            reused_cache,
+            status: "running".into(),
+            message: format!(
+                "已拉取 {}/{} 篇（新增 {}，去重合并 {}）",
+                fetched.min(target),
                 target,
                 inserted_new,
-                deduplicated_merged,
-                reused_cache,
-                status: "running".into(),
-                message: format!("已拉取 {}/{} 篇（新增 {}，去重合并 {}）", fetched.min(target), target, inserted_new, deduplicated_merged),
-            },
-        );
+                deduplicated_merged
+            ),
+        };
+        update_active_download_snapshot(state, &progress_evt);
+        let _ = app.emit(PUBMED_PROGRESS_EVENT, progress_evt);
 
         if batch_count < batch_size {
             break;
         }
     }
 
-    let final_status = if cancelled { "paused" } else { "idle" };
-    let pause_reason = if cancelled {
-        Some("user_cancelled_download".to_string())
-    } else {
-        None
-    };
-
+    // H4: Cancelling or completing a PubMed download NEVER marks `projects.status = 'paused'`
+    // with `user_cancelled_download` — it restores `idle` (or an existing AI batch pause).
     let pid_done = project_id.to_string();
-    let status_owned = final_status.to_string();
+    let status_owned = restored_status;
+    let pause_reason = restored_pause_reason;
     state
         .db
         .run(move |conn| {

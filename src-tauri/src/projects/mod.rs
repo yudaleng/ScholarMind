@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::db::{new_id, now_ms};
+use crate::db::{new_id, now_ms, repo};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AnalysisSummaryDto, CreateProjectInput, DataQualityAudit, ProjectDetailDto,
@@ -11,15 +11,16 @@ use crate::models::{
     UpdateProjectInput,
 };
 
-/// Startup self-healing: resets any projects stuck in `status = 'downloading'`
-/// after an unexpected crash or app restart to `status = 'paused'`.
+/// H4: Startup self-healing resets any projects stuck in `status = 'downloading'`
+/// after an unexpected crash or restart back to `status = 'idle'` (NEVER `'paused'`),
+/// so PubMed download interruptions are never misidentified as paused AI batch runs.
 pub fn recover_stale_downloading_projects(conn: &Connection) -> AppResult<usize> {
     let now = now_ms();
     let updated = conn.execute(
         r#"
         UPDATE projects
-        SET status = 'paused',
-            pause_reason = 'app_restarted_during_download',
+        SET status = 'idle',
+            pause_reason = NULL,
             updated_at = ?1
         WHERE status = 'downloading' AND deleted_at IS NULL
         "#,
@@ -27,7 +28,7 @@ pub fn recover_stale_downloading_projects(conn: &Connection) -> AppResult<usize>
     )?;
     if updated > 0 {
         log::warn!(
-            "Recovered {} project(s) left in 'downloading' state after restart",
+            "Recovered {} project(s) left in 'downloading' state after restart -> idle",
             updated
         );
     }
@@ -99,18 +100,41 @@ pub fn list_projects(conn: &Connection) -> AppResult<Vec<ProjectSummaryDto>> {
             p.updated_at,
             COALESCE(agg.paper_count, 0),
             COALESCE(agg.analyzed_count, 0),
+            COALESCE(agg.translated_count, 0),
             COALESCE(agg.reused_cache_count, 0),
             COALESCE(agg.include_count, 0),
             COALESCE(agg.exclude_count, 0),
             COALESCE(agg.maybe_count, 0),
             COALESCE(agg.unreviewed_count, 0)
         FROM projects p
-        LEFT JOIN templates t ON t.id = p.template_id AND t.deleted_at IS NULL
+        LEFT JOIN templates t ON t.id = p.template_id
         LEFT JOIN (
             SELECT
                 pp.project_id,
                 COUNT(*) AS paper_count,
-                SUM(CASE WHEN ar.status = 'succeeded' THEN 1 ELSE 0 END) AS analyzed_count,
+                SUM(
+                    CASE
+                        WHEN ar.status = 'succeeded'
+                         AND COALESCE(ar.provider_id, '') != 'manual'
+                         AND COALESCE(ar.model_id, '') != 'manual'
+                        THEN 1 ELSE 0
+                    END
+                ) AS analyzed_count,
+                SUM(
+                    CASE
+                        WHEN (ar.title_zh IS NOT NULL AND TRIM(ar.title_zh) != '')
+                          OR (ar.abstract_zh IS NOT NULL AND TRIM(ar.abstract_zh) != '')
+                          OR (
+                              pp.reused_from_cache = 0
+                              AND ar.project_id = pp.project_id
+                              AND (
+                                  (ar.edited_title_zh IS NOT NULL AND TRIM(ar.edited_title_zh) != '')
+                                  OR (ar.edited_abstract_zh IS NOT NULL AND TRIM(ar.edited_abstract_zh) != '')
+                              )
+                          )
+                        THEN 1 ELSE 0
+                    END
+                ) AS translated_count,
                 SUM(CASE WHEN pp.reused_from_cache = 1 THEN 1 ELSE 0 END) AS reused_cache_count,
                 SUM(CASE WHEN pp.screening_status = 'include' THEN 1 ELSE 0 END) AS include_count,
                 SUM(CASE WHEN pp.screening_status = 'exclude' THEN 1 ELSE 0 END) AS exclude_count,
@@ -130,13 +154,15 @@ pub fn list_projects(conn: &Connection) -> AppResult<Vec<ProjectSummaryDto>> {
     let rows = stmt.query_map([], map_project_summary_row)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row?);
+        let mut item = row?;
+        item.cost_by_currency = repo::compute_project_cost_by_currency(conn, &item.id)?;
+        out.push(item);
     }
     Ok(out)
 }
 
 pub fn get_project_summary(conn: &Connection, project_id: &str) -> AppResult<ProjectSummaryDto> {
-    conn.query_row(
+    let mut summary = conn.query_row(
         r#"
         SELECT
             p.id,
@@ -159,18 +185,41 @@ pub fn get_project_summary(conn: &Connection, project_id: &str) -> AppResult<Pro
             p.updated_at,
             COALESCE(agg.paper_count, 0),
             COALESCE(agg.analyzed_count, 0),
+            COALESCE(agg.translated_count, 0),
             COALESCE(agg.reused_cache_count, 0),
             COALESCE(agg.include_count, 0),
             COALESCE(agg.exclude_count, 0),
             COALESCE(agg.maybe_count, 0),
             COALESCE(agg.unreviewed_count, 0)
         FROM projects p
-        LEFT JOIN templates t ON t.id = p.template_id AND t.deleted_at IS NULL
+        LEFT JOIN templates t ON t.id = p.template_id
         LEFT JOIN (
             SELECT
                 pp.project_id,
                 COUNT(*) AS paper_count,
-                SUM(CASE WHEN ar.status = 'succeeded' THEN 1 ELSE 0 END) AS analyzed_count,
+                SUM(
+                    CASE
+                        WHEN ar.status = 'succeeded'
+                         AND COALESCE(ar.provider_id, '') != 'manual'
+                         AND COALESCE(ar.model_id, '') != 'manual'
+                        THEN 1 ELSE 0
+                    END
+                ) AS analyzed_count,
+                SUM(
+                    CASE
+                        WHEN (ar.title_zh IS NOT NULL AND TRIM(ar.title_zh) != '')
+                          OR (ar.abstract_zh IS NOT NULL AND TRIM(ar.abstract_zh) != '')
+                          OR (
+                              pp.reused_from_cache = 0
+                              AND ar.project_id = pp.project_id
+                              AND (
+                                  (ar.edited_title_zh IS NOT NULL AND TRIM(ar.edited_title_zh) != '')
+                                  OR (ar.edited_abstract_zh IS NOT NULL AND TRIM(ar.edited_abstract_zh) != '')
+                              )
+                          )
+                        THEN 1 ELSE 0
+                    END
+                ) AS translated_count,
                 SUM(CASE WHEN pp.reused_from_cache = 1 THEN 1 ELSE 0 END) AS reused_cache_count,
                 SUM(CASE WHEN pp.screening_status = 'include' THEN 1 ELSE 0 END) AS include_count,
                 SUM(CASE WHEN pp.screening_status = 'exclude' THEN 1 ELSE 0 END) AS exclude_count,
@@ -188,7 +237,9 @@ pub fn get_project_summary(conn: &Connection, project_id: &str) -> AppResult<Pro
         map_project_summary_row,
     )
     .optional()?
-    .ok_or_else(|| AppError::NotFound(format!("未找到项目 {project_id}")))
+    .ok_or_else(|| AppError::NotFound(format!("未找到项目 {project_id}")))?;
+    summary.cost_by_currency = repo::compute_project_cost_by_currency(conn, project_id)?;
+    Ok(summary)
 }
 
 fn map_project_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSummaryDto> {
@@ -216,11 +267,13 @@ fn map_project_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectS
         updated_at: row.get(17)?,
         paper_count: row.get(18)?,
         analyzed_count: row.get(19)?,
-        reused_cache_count: row.get(20)?,
-        include_count: row.get(21)?,
-        exclude_count: row.get(22)?,
-        maybe_count: row.get(23)?,
-        unreviewed_count: row.get(24)?,
+        translated_count: row.get(20)?,
+        reused_cache_count: row.get(21)?,
+        include_count: row.get(22)?,
+        exclude_count: row.get(23)?,
+        maybe_count: row.get(24)?,
+        unreviewed_count: row.get(25)?,
+        cost_by_currency: BTreeMap::new(),
     })
 }
 
@@ -381,23 +434,9 @@ fn rebind_project_template_cache(
 
     for (pp_id, paper_id) in links {
         let cached_id: Option<String> = match (template_id, template_version) {
-            (Some(tid), Some(tver)) => conn
-                .query_row(
-                    r#"
-                    SELECT id
-                    FROM analysis_results
-                    WHERE paper_id = ?1
-                      AND template_id = ?2
-                      AND template_version = ?3
-                      AND status = 'succeeded'
-                      AND deleted_at IS NULL
-                    ORDER BY updated_at DESC
-                    LIMIT 1
-                    "#,
-                    params![paper_id, tid, tver],
-                    |r| r.get(0),
-                )
-                .optional()?,
+            (Some(tid), Some(tver)) => {
+                repo::find_reusable_ai_analysis(conn, &paper_id, tid, tver)?.map(|(id, _)| id)
+            }
             _ => None,
         };
         let reused = i64::from(cached_id.is_some());
@@ -596,14 +635,17 @@ pub fn compute_data_quality_audit(
 pub fn get_project_detail(conn: &Connection, project_id: &str) -> AppResult<ProjectDetailDto> {
     let project = get_project_summary(conn, project_id)?;
     let quality = compute_data_quality_audit(conn, project_id)?;
+    // M6: Allow reading soft-deleted historical frozen template snapshots (marked `is_deleted: true`).
     let bound_template = project
         .template_id
         .as_deref()
-        .and_then(|tid| crate::templates::get_template(conn, tid).ok());
+        .and_then(|tid| crate::templates::get_template_including_deleted(conn, tid).ok());
+    let cost_by_currency = project.cost_by_currency.clone();
     Ok(ProjectDetailDto {
         project,
         quality,
         bound_template,
+        cost_by_currency,
     })
 }
 
@@ -1035,12 +1077,59 @@ mod tests {
         let recovered = recover_stale_downloading_projects(&conn).unwrap();
         assert_eq!(recovered, 1);
 
+        // H4: Interrupted downloads recover to `idle` with NULL pause_reason (NEVER `paused`)
         let after = get_project_summary(&conn, &p.id).unwrap();
-        assert_eq!(after.status, "paused");
+        assert_eq!(after.status, "idle");
+        assert!(after.pause_reason.is_none());
+    }
+
+    #[test]
+    fn m6_deleting_custom_template_preserves_readonly_snapshot_for_bound_project() {
+        let mut conn = setup_conn();
+        let custom = crate::templates::save_template(
+            &mut conn,
+            crate::models::SaveTemplateInput {
+                id: None,
+                slug: Some("deletable-custom-tpl".into()),
+                name: "待删除自定义模板".into(),
+                description: "测试软删快照".into(),
+                output_language: "zh-CN".into(),
+                fields: vec![crate::models::TemplateField {
+                    key: "key_finding".into(),
+                    label: "关键发现".into(),
+                    description: "".into(),
+                    data_type: "text".into(),
+                    required: true,
+                }],
+                custom_instructions: None,
+            },
+        )
+        .unwrap();
+        let proj = create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "绑定待删模板项目".into(),
+                source_mode: Some("local_import".into()),
+                template_id: Some(custom.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Soft-delete the custom template
+        crate::templates::delete_template(&mut conn, &custom.id).unwrap();
+
+        // Project summary & detail MUST still expose template name and frozen read-only snapshot with `is_deleted: true`!
+        let detail = get_project_detail(&conn, &proj.id).unwrap();
         assert_eq!(
-            after.pause_reason.as_deref(),
-            Some("app_restarted_during_download")
+            detail.project.template_name.as_deref(),
+            Some("待删除自定义模板")
         );
+        let bound = detail
+            .bound_template
+            .expect("deleted bound template must remain readable as snapshot");
+        assert!(bound.is_deleted);
+        assert_eq!(bound.fields[0].label, "关键发现");
     }
 
     #[test]

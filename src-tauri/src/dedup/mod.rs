@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
 use crate::db::{new_id, now_ms};
@@ -446,23 +446,8 @@ fn find_reusable_analysis_id(
     let (Some(tid), Some(tver)) = (template_id, template_version) else {
         return Ok(None);
     };
-    conn.query_row(
-        r#"
-        SELECT id
-        FROM analysis_results
-        WHERE paper_id = ?1
-          AND template_id = ?2
-          AND template_version = ?3
-          AND status = 'succeeded'
-          AND deleted_at IS NULL
-        ORDER BY updated_at DESC
-        LIMIT 1
-        "#,
-        params![paper_id, tid, tver],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
+    Ok(crate::db::repo::find_reusable_ai_analysis(conn, paper_id, tid, tver)?
+        .map(|(id, _)| id))
 }
 
 /// Ingests a batch of parsed paper candidates into `papers` + `project_papers`

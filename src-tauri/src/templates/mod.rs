@@ -27,7 +27,7 @@ pub fn list_templates(conn: &Connection, include_all_versions: bool) -> AppResul
         r#"
         SELECT id, slug, name, version, is_builtin, description,
                output_language, fields_json, custom_instructions,
-               created_at, updated_at
+               created_at, updated_at, deleted_at
         FROM templates
         WHERE deleted_at IS NULL
         ORDER BY is_builtin DESC, slug ASC, version DESC
@@ -36,7 +36,7 @@ pub fn list_templates(conn: &Connection, include_all_versions: bool) -> AppResul
         r#"
         SELECT t.id, t.slug, t.name, t.version, t.is_builtin, t.description,
                t.output_language, t.fields_json, t.custom_instructions,
-               t.created_at, t.updated_at
+               t.created_at, t.updated_at, t.deleted_at
         FROM templates t
         INNER JOIN (
             SELECT slug, MAX(version) AS max_ver
@@ -63,9 +63,30 @@ pub fn get_template(conn: &Connection, template_id: &str) -> AppResult<TemplateD
         r#"
         SELECT id, slug, name, version, is_builtin, description,
                output_language, fields_json, custom_instructions,
-               created_at, updated_at
+               created_at, updated_at, deleted_at
         FROM templates
         WHERE id = ?1 AND deleted_at IS NULL
+        "#,
+        params![template_id],
+        map_template_row,
+    )
+    .optional()?
+    .ok_or_else(|| AppError::NotFound(format!("未找到模板 {template_id}")))
+}
+
+/// M6: Loads a template by ID even if it has been soft-deleted, returning `is_deleted: true`
+/// so existing projects bound to a deleted custom template retain a full read-only snapshot.
+pub fn get_template_including_deleted(
+    conn: &Connection,
+    template_id: &str,
+) -> AppResult<TemplateDto> {
+    conn.query_row(
+        r#"
+        SELECT id, slug, name, version, is_builtin, description,
+               output_language, fields_json, custom_instructions,
+               created_at, updated_at, deleted_at
+        FROM templates
+        WHERE id = ?1
         "#,
         params![template_id],
         map_template_row,
@@ -77,12 +98,14 @@ pub fn get_template(conn: &Connection, template_id: &str) -> AppResult<TemplateD
 fn map_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateDto> {
     let fields_json: String = row.get(7)?;
     let fields: Vec<TemplateField> = serde_json::from_str(&fields_json).unwrap_or_default();
+    let deleted_at: Option<i64> = row.get(11)?;
     Ok(TemplateDto {
         id: row.get(0)?,
         slug: row.get(1)?,
         name: row.get(2)?,
         version: row.get(3)?,
         is_builtin: row.get::<_, i64>(4)? != 0,
+        is_deleted: deleted_at.is_some(),
         description: row.get(5)?,
         output_language: row.get(6)?,
         fields,
@@ -114,6 +137,11 @@ fn sanitize_fields(fields: Vec<TemplateField>) -> AppResult<Vec<TemplateField>> 
         {
             return Err(AppError::Validation(format!(
                 "字段 Key「{key}」仅支持英文字母、数字、下划线或短横线"
+            )));
+        }
+        if key.eq_ignore_ascii_case("title_zh") || key.eq_ignore_ascii_case("abstract_zh") {
+            return Err(AppError::Validation(format!(
+                "字段 Key「{key}」为系统内置翻译保留键，请更换其他名称"
             )));
         }
         if !seen_keys.insert(key.to_ascii_lowercase()) {
@@ -468,6 +496,7 @@ pub fn build_system_prompt_with_options(
 pub fn preview_template_prompt(
     input: SaveTemplateInput,
     sample_abstract: Option<String>,
+    include_translation: bool,
 ) -> AppResult<TemplatePromptPreview> {
     let fields = sanitize_fields(input.fields)?;
     let name = if input.name.trim().is_empty() {
@@ -475,12 +504,13 @@ pub fn preview_template_prompt(
     } else {
         input.name.trim()
     };
-    let (system_prompt, schema_example_json) = build_system_prompt(
+    let (system_prompt, schema_example_json) = build_system_prompt_with_options(
         name,
         1,
         &input.output_language,
         &fields,
         input.custom_instructions.as_deref(),
+        include_translation,
     );
 
     let sample = sample_abstract
@@ -638,5 +668,35 @@ mod tests {
         assert_ne!(imported.id, pico.id);
         assert_eq!(imported.name, pico.name);
         assert_eq!(imported.fields, pico.fields);
+    }
+
+    #[test]
+    fn rejects_reserved_translation_keys_case_insensitively() {
+        let mut conn = setup_conn();
+        for bad_key in ["title_zh", "TITLE_ZH", "abstract_zh", "Abstract_Zh"] {
+            let err = save_template(
+                &mut conn,
+                SaveTemplateInput {
+                    id: None,
+                    slug: None,
+                    name: "非法保留键模板".into(),
+                    description: "".into(),
+                    output_language: "zh-CN".into(),
+                    fields: vec![TemplateField {
+                        key: bad_key.into(),
+                        label: "测试".into(),
+                        description: "".into(),
+                        data_type: "text".into(),
+                        required: true,
+                    }],
+                    custom_instructions: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("保留键"),
+                "expected reserved-key rejection for {bad_key}, got {err}"
+            );
+        }
     }
 }

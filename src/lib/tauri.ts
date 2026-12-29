@@ -17,6 +17,7 @@ import type {
   BatchProgressSnapshot,
   BootstrapState,
   CreateProjectInput,
+  DashboardSummaryDto,
   DiagnosticsReport,
   EasyScholarTestResult,
   ExportFormat,
@@ -110,10 +111,12 @@ export const api = {
   previewTemplatePrompt: (
     input: SaveTemplateInput,
     sampleAbstract?: string,
+    includeTranslation?: boolean,
   ) =>
     invoke<TemplatePromptPreview>("preview_template_prompt", {
       input,
       sampleAbstract: sampleAbstract ?? null,
+      includeTranslation: includeTranslation ?? null,
     }),
 
   exportTemplateJson: (templateId: string) =>
@@ -241,6 +244,9 @@ export const api = {
       savePath: savePath ?? null,
     }),
 
+  getDashboardSummary: () =>
+    invoke<DashboardSummaryDto>("get_dashboard_summary"),
+
   // ── M2: Multi-Project Management ────────────────────────────────────────
   listProjects: () => invoke<ProjectSummaryDto[]>("list_projects"),
 
@@ -292,6 +298,9 @@ export const api = {
 
   cancelPubMedDownload: (projectId: string) =>
     invoke<boolean>("cancel_pubmed_download", { projectId }),
+
+  listActiveDownloads: () =>
+    invoke<PubMedDownloadProgressEvent[]>("list_active_downloads"),
 
   onPubMedDownloadProgress: async (
     handler: (payload: PubMedDownloadProgressEvent) => void,

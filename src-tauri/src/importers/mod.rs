@@ -10,18 +10,26 @@ use std::path::Path;
 use crate::error::{AppError, AppResult};
 use crate::models::{InspectedImportFile, PaperCandidate};
 
-/// Decodes raw bytes with UTF-8 BOM stripping, tolerant GB18030/UTF-8 lossy fallback,
-/// and newline normalization (`\r\n` and `\r` -> `\n`).
+/// Decodes raw bytes with UTF-8 / UTF-16 LE / UTF-16 BE BOM handling, tolerant
+/// GB18030 / UTF-8 lossy fallback, and newline normalization (`\r\n` and `\r` -> `\n`).
 pub fn decode_text_bytes(bytes: &[u8]) -> String {
-    let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let decoded = match std::str::from_utf8(without_bom) {
-        Ok(valid) => valid.to_string(),
-        Err(_) => {
-            let (cow, _, had_errors) = encoding_rs::GB18030.decode(without_bom);
-            if !had_errors {
-                cow.into_owned()
-            } else {
-                String::from_utf8_lossy(without_bom).into_owned()
+    let decoded = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (cow, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
+        cow.into_owned()
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (cow, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
+        cow.into_owned()
+    } else {
+        let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        match std::str::from_utf8(without_bom) {
+            Ok(valid) => valid.to_string(),
+            Err(_) => {
+                let (cow, _, had_errors) = encoding_rs::GB18030.decode(without_bom);
+                if !had_errors {
+                    cow.into_owned()
+                } else {
+                    String::from_utf8_lossy(without_bom).into_owned()
+                }
             }
         }
     };
@@ -183,4 +191,30 @@ pub fn parse_local_file(
     }
 
     Ok((records, warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf16_le_and_be_bom_text_cleanly() {
+        let sample = "TY  - JOUR\r\nTI  - 临床医学研究\r\nER  - \r\n";
+
+        // UTF-16 LE with BOM (FF FE)
+        let mut le_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in sample.encode_utf16() {
+            le_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded_le = decode_text_bytes(&le_bytes);
+        assert_eq!(decoded_le, "TY  - JOUR\nTI  - 临床医学研究\nER  - \n");
+
+        // UTF-16 BE with BOM (FE FF)
+        let mut be_bytes = vec![0xFEu8, 0xFFu8];
+        for unit in sample.encode_utf16() {
+            be_bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        let decoded_be = decode_text_bytes(&be_bytes);
+        assert_eq!(decoded_be, "TY  - JOUR\nTI  - 临床医学研究\nER  - \n");
+    }
 }

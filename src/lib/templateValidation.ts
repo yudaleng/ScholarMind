@@ -29,6 +29,9 @@ export function validateTemplateDraft(
       errors.push(`字段 Key「${key}」仅支持英文字母、数字、下划线或短横线`);
     }
     const lower = key.toLowerCase();
+    if (lower === "title_zh" || lower === "abstract_zh") {
+      errors.push(`字段 Key「${key}」为系统内置翻译保留键，请更换其他名称`);
+    }
     if (seen.has(lower)) {
       errors.push(`字段 Key「${key}」存在重复`);
     }

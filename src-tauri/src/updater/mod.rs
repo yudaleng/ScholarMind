@@ -8,6 +8,29 @@ use crate::error::{AppError, AppResult};
 use crate::models::UpdateCheckResult;
 
 pub const UPDATE_CHECK_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+pub const DEFAULT_UPDATE_FEED_URL: &str =
+    "https://github.com/yudaleng/ScholarMind/releases/latest/download/latest.json";
+pub const FALLBACK_GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/yudaleng/ScholarMind/releases/latest";
+pub const OFFICIAL_RELEASES_PAGE_URL: &str =
+    "https://github.com/yudaleng/ScholarMind/releases";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedFetchError {
+    NotFound,
+    RateLimited(String),
+    Other(String),
+}
+
+impl std::fmt::Display for FeedFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "更新源返回 HTTP 404（尚未发布正式版本）"),
+            Self::RateLimited(msg) => write!(f, "{msg}"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -119,7 +142,7 @@ pub struct ParsedRelease {
 
 #[async_trait]
 pub trait ReleaseFeedClient: Send + Sync {
-    async fn fetch_feed_json(&self, url: &str) -> AppResult<Value>;
+    async fn fetch_feed_json(&self, url: &str) -> Result<Value, FeedFetchError>;
 }
 
 pub struct HttpReleaseFeedClient {
@@ -134,18 +157,18 @@ impl HttpReleaseFeedClient {
 
 #[async_trait]
 impl ReleaseFeedClient for HttpReleaseFeedClient {
-    async fn fetch_feed_json(&self, url: &str) -> AppResult<Value> {
+    async fn fetch_feed_json(&self, url: &str) -> Result<Value, FeedFetchError> {
         let trimmed = url.trim();
         if !trimmed.starts_with("https://")
             && !trimmed.starts_with("http://127.0.0.1")
             && !trimmed.starts_with("http://localhost")
         {
-            return Err(AppError::Validation(
+            return Err(FeedFetchError::Other(
                 "更新源地址必须使用 https:// 协议".into(),
             ));
         }
 
-        let resp = self
+        let mut req = self
             .http
             .get(trimmed)
             .timeout(Duration::from_secs(15))
@@ -156,14 +179,44 @@ impl ReleaseFeedClient for HttpReleaseFeedClient {
             .header(
                 reqwest::header::ACCEPT,
                 "application/vnd.github+json, application/json",
-            )
+            );
+
+        if trimmed.contains("api.github.com") {
+            req = req.header("X-GitHub-Api-Version", "2022-11-28");
+        }
+
+        let resp = req
             .send()
             .await
-            .map_err(|err| AppError::Network(format!("请求更新源失败：{err}")))?;
+            .map_err(|err| FeedFetchError::Other(format!("请求更新源失败：{err}")))?;
 
         let status = resp.status();
+        let rate_remaining = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        if status.as_u16() == 404 {
+            return Err(FeedFetchError::NotFound);
+        }
+        if status.as_u16() == 403 {
+            let body = resp.text().await.unwrap_or_default();
+            let lower = body.to_ascii_lowercase();
+            if rate_remaining.as_deref() == Some("0")
+                || lower.contains("rate limit")
+                || lower.contains("secondary rate")
+            {
+                return Err(FeedFetchError::RateLimited(
+                    "GitHub 接口触发访问频率限制（HTTP 403），请稍后再试或直接打开 GitHub Releases 页面查看".into(),
+                ));
+            }
+            return Err(FeedFetchError::Other(
+                "访问更新源被拒绝（HTTP 403），请稍后再试或检查更新源地址".into(),
+            ));
+        }
         if !status.is_success() {
-            return Err(AppError::Network(format!(
+            return Err(FeedFetchError::Other(format!(
                 "更新源返回异常 HTTP 状态码：{}",
                 status.as_u16()
             )));
@@ -171,7 +224,7 @@ impl ReleaseFeedClient for HttpReleaseFeedClient {
 
         resp.json::<Value>()
             .await
-            .map_err(|err| AppError::Network(format!("解析更新源 JSON 失败：{err}")))
+            .map_err(|err| FeedFetchError::Other(format!("解析更新源 JSON 失败：{err}")))
     }
 }
 
@@ -339,20 +392,30 @@ fn parse_single_release_object(obj: &Value) -> AppResult<Option<ParsedRelease>> 
 }
 
 /// Selects the best installer asset matching the current OS and CPU architecture.
+/// Explicitly excludes non-installer files (`.txt`, `.md`, `.json`, `.sig`, `.sha256`, `.zip`, etc.).
 pub fn select_best_asset_for_platform<'a>(
     assets: &'a [ReleaseAsset],
     os: &str,
     arch: &str,
 ) -> Option<&'a ReleaseAsset> {
+    const EXCLUDED_SUFFIXES: &[&str] = &[
+        ".txt",
+        ".md",
+        ".json",
+        ".sig",
+        ".sha256",
+        ".sha512",
+        ".asc",
+        ".zip",
+        ".yml",
+        ".yaml",
+        ".blockmap",
+    ];
     let mut best: Option<(i32, &'a ReleaseAsset)> = None;
 
     for asset in assets {
         let lower = asset.name.to_ascii_lowercase();
-        if lower.ends_with(".sig")
-            || lower.ends_with(".sha256")
-            || lower.ends_with(".asc")
-            || lower.ends_with(".json")
-        {
+        if EXCLUDED_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
             continue;
         }
 
@@ -383,8 +446,6 @@ fn score_asset(lower: &str, os: &str, arch: &str) -> i32 {
                 100
             } else if lower.ends_with(".app.tar.gz") || lower.ends_with(".pkg") {
                 80
-            } else if lower.contains("darwin") || lower.contains("macos") {
-                60
             } else {
                 return 0;
             };
@@ -417,8 +478,6 @@ fn score_asset(lower: &str, os: &str, arch: &str) -> i32 {
                 100
             } else if lower.ends_with(".msi") {
                 90
-            } else if lower.contains("windows") || lower.contains("win") {
-                60
             } else {
                 return 0;
             };
@@ -449,8 +508,6 @@ fn score_asset(lower: &str, os: &str, arch: &str) -> i32 {
                 90
             } else if lower.ends_with(".rpm") {
                 70
-            } else if lower.contains("linux") {
-                50
             } else {
                 return 0;
             };
@@ -491,26 +548,27 @@ pub struct CheckUpdateParams<'a> {
 
 /// Evaluates whether an update check should execute, fetches and parses the feed via `client`,
 /// and returns a structured, UI-ready `UpdateCheckResult` without panicking on network errors.
+///
+/// - When `feed_url` is empty, automatically uses `DEFAULT_UPDATE_FEED_URL` (`yudaleng/ScholarMind` static `latest.json`).
+/// - When using the official default `latest.json` and it returns 404/error, smoothly falls back
+///   to `FALLBACK_GITHUB_RELEASES_API_URL`.
+/// - When both return HTTP 404 (no official release published yet), returns `status = "no_release"`.
 pub async fn check_for_updates(
     client: &dyn ReleaseFeedClient,
     params: CheckUpdateParams<'_>,
 ) -> UpdateCheckResult {
-    let trimmed_url = params.feed_url.trim();
-    if trimmed_url.is_empty() {
-        return UpdateCheckResult {
-            status: "unconfigured".into(),
-            current_version: params.current_version.to_string(),
-            latest_version: None,
-            release_name: None,
-            release_notes: None,
-            published_at: None,
-            download_url: None,
-            release_page_url: None,
-            matched_asset_name: None,
-            checked_at: params.last_checked_at,
-            message: "当前为本机开发版，填入 Releases 地址后即可开启在线检查".into(),
-        };
-    }
+    let configured = params.feed_url.trim();
+    let using_default_feed = configured.is_empty() || configured == DEFAULT_UPDATE_FEED_URL;
+    let primary_url = if configured.is_empty() {
+        DEFAULT_UPDATE_FEED_URL
+    } else {
+        configured
+    };
+    let default_release_page = if using_default_feed {
+        Some(OFFICIAL_RELEASES_PAGE_URL.to_string())
+    } else {
+        None
+    };
 
     if !params.force {
         if !params.auto_check_enabled {
@@ -522,7 +580,7 @@ pub async fn check_for_updates(
                 release_notes: None,
                 published_at: None,
                 download_url: None,
-                release_page_url: None,
+                release_page_url: default_release_page,
                 matched_asset_name: None,
                 checked_at: params.last_checked_at,
                 message: "已关闭启动自动检查更新".into(),
@@ -538,7 +596,7 @@ pub async fn check_for_updates(
                     release_notes: None,
                     published_at: None,
                     download_url: None,
-                    release_page_url: None,
+                    release_page_url: default_release_page,
                     matched_asset_name: None,
                     checked_at: Some(last),
                     message: "距离上次自动检查未满 24 小时，已跳过静默检查".into(),
@@ -547,9 +605,36 @@ pub async fn check_for_updates(
         }
     }
 
-    let payload = match client.fetch_feed_json(trimmed_url).await {
+    let fetch_result = match client.fetch_feed_json(primary_url).await {
+        Ok(val) => Ok(val),
+        Err(primary_err) if using_default_feed => {
+            log::info!(
+                "Official latest.json primary feed unavailable ({}), falling back to GitHub Releases API",
+                primary_err
+            );
+            client.fetch_feed_json(FALLBACK_GITHUB_RELEASES_API_URL).await
+        }
+        Err(err) => Err(err),
+    };
+
+    let payload = match fetch_result {
         Ok(val) => val,
-        Err(err) => {
+        Err(FeedFetchError::NotFound) => {
+            return UpdateCheckResult {
+                status: "no_release".into(),
+                current_version: params.current_version.to_string(),
+                latest_version: None,
+                release_name: None,
+                release_notes: None,
+                published_at: None,
+                download_url: None,
+                release_page_url: default_release_page,
+                matched_asset_name: None,
+                checked_at: Some(params.now_ms),
+                message: "当前仓库尚未发布正式版本，已处于最新本机版本".into(),
+            };
+        }
+        Err(FeedFetchError::RateLimited(msg)) => {
             return UpdateCheckResult {
                 status: "error".into(),
                 current_version: params.current_version.to_string(),
@@ -558,10 +643,25 @@ pub async fn check_for_updates(
                 release_notes: None,
                 published_at: None,
                 download_url: None,
-                release_page_url: None,
+                release_page_url: default_release_page,
                 matched_asset_name: None,
                 checked_at: params.last_checked_at,
-                message: format!("检查更新失败：{err}"),
+                message: msg,
+            };
+        }
+        Err(FeedFetchError::Other(msg)) => {
+            return UpdateCheckResult {
+                status: "error".into(),
+                current_version: params.current_version.to_string(),
+                latest_version: None,
+                release_name: None,
+                release_notes: None,
+                published_at: None,
+                download_url: None,
+                release_page_url: default_release_page,
+                matched_asset_name: None,
+                checked_at: params.last_checked_at,
+                message: format!("检查更新失败：{msg}"),
             };
         }
     };
@@ -570,17 +670,17 @@ pub async fn check_for_updates(
         Ok(Some(rel)) => rel,
         Ok(None) => {
             return UpdateCheckResult {
-                status: "up_to_date".into(),
+                status: "no_release".into(),
                 current_version: params.current_version.to_string(),
-                latest_version: Some(params.current_version.to_string()),
+                latest_version: None,
                 release_name: None,
                 release_notes: None,
                 published_at: None,
                 download_url: None,
-                release_page_url: None,
+                release_page_url: default_release_page,
                 matched_asset_name: None,
                 checked_at: Some(params.now_ms),
-                message: "暂无正式发布版本（已忽略草稿或预发布版本）".into(),
+                message: "当前仓库尚未发布正式版本，已处于最新本机版本".into(),
             };
         }
         Err(err) => {
@@ -592,7 +692,7 @@ pub async fn check_for_updates(
                 release_notes: None,
                 published_at: None,
                 download_url: None,
-                release_page_url: None,
+                release_page_url: default_release_page,
                 matched_asset_name: None,
                 checked_at: params.last_checked_at,
                 message: format!("解析更新源内容失败：{err}"),
@@ -608,10 +708,11 @@ pub async fn check_for_updates(
     });
 
     let latest_str = parsed.version.canonical_string();
+    let release_page_url = parsed.release_page_url.or(default_release_page);
     let matched_asset = select_best_asset_for_platform(&parsed.assets, params.os, params.arch);
     let download_url = matched_asset
         .map(|a| a.download_url.clone())
-        .or_else(|| parsed.release_page_url.clone());
+        .or_else(|| release_page_url.clone());
 
     if parsed.version > current {
         UpdateCheckResult {
@@ -622,7 +723,7 @@ pub async fn check_for_updates(
             release_notes: parsed.release_notes,
             published_at: parsed.published_at,
             download_url,
-            release_page_url: parsed.release_page_url,
+            release_page_url,
             matched_asset_name: matched_asset.map(|a| a.name.clone()),
             checked_at: Some(params.now_ms),
             message: format!("发现新版本 v{latest_str}"),
@@ -636,7 +737,7 @@ pub async fn check_for_updates(
             release_notes: parsed.release_notes,
             published_at: parsed.published_at,
             download_url,
-            release_page_url: parsed.release_page_url,
+            release_page_url,
             matched_asset_name: matched_asset.map(|a| a.name.clone()),
             checked_at: Some(params.now_ms),
             message: format!("当前已是最新版本 v{}", params.current_version),
@@ -649,10 +750,12 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Mutex;
 
     struct MockFeedClient {
-        result: Result<Value, String>,
+        result: Result<Value, FeedFetchError>,
         calls: AtomicUsize,
+        requested_urls: Mutex<Vec<String>>,
     }
 
     impl MockFeedClient {
@@ -660,29 +763,65 @@ mod tests {
             Self {
                 result: Ok(val),
                 calls: AtomicUsize::new(0),
+                requested_urls: Mutex::new(Vec::new()),
             }
         }
 
-        fn err(msg: &str) -> Self {
+        fn err(err: FeedFetchError) -> Self {
             Self {
-                result: Err(msg.to_string()),
+                result: Err(err),
                 calls: AtomicUsize::new(0),
+                requested_urls: Mutex::new(Vec::new()),
             }
         }
 
         fn call_count(&self) -> usize {
             self.calls.load(AtomicOrdering::SeqCst)
         }
+
+        fn urls(&self) -> Vec<String> {
+            self.requested_urls.lock().unwrap().clone()
+        }
     }
 
     #[async_trait]
     impl ReleaseFeedClient for MockFeedClient {
-        async fn fetch_feed_json(&self, _url: &str) -> AppResult<Value> {
+        async fn fetch_feed_json(&self, url: &str) -> Result<Value, FeedFetchError> {
             self.calls.fetch_add(1, AtomicOrdering::SeqCst);
-            match &self.result {
-                Ok(v) => Ok(v.clone()),
-                Err(msg) => Err(AppError::Network(msg.clone())),
+            self.requested_urls.lock().unwrap().push(url.to_string());
+            self.result.clone()
+        }
+    }
+
+    struct RoutingFeedClient {
+        responses: std::collections::HashMap<String, Result<Value, FeedFetchError>>,
+        requested_urls: Mutex<Vec<String>>,
+    }
+
+    impl RoutingFeedClient {
+        fn new(entries: Vec<(&str, Result<Value, FeedFetchError>)>) -> Self {
+            Self {
+                responses: entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+                requested_urls: Mutex::new(Vec::new()),
             }
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.requested_urls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ReleaseFeedClient for RoutingFeedClient {
+        async fn fetch_feed_json(&self, url: &str) -> Result<Value, FeedFetchError> {
+            self.requested_urls.lock().unwrap().push(url.to_string());
+            self.responses
+                .get(url)
+                .cloned()
+                .unwrap_or(Err(FeedFetchError::NotFound))
         }
     }
 
@@ -751,28 +890,155 @@ mod tests {
         assert_eq!(linux_x64.download_url, "https://dl/linux-x64.AppImage");
     }
 
+    #[test]
+    fn excludes_non_installer_assets_even_when_platform_keywords_appear() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "macos-aarch64-notes.txt".into(),
+                download_url: "https://dl/notes.txt".into(),
+            },
+            ReleaseAsset {
+                name: "windows-x64-readme.md".into(),
+                download_url: "https://dl/readme.md".into(),
+            },
+            ReleaseAsset {
+                name: "ScholarMind_1.0.1_windows_x64.zip".into(),
+                download_url: "https://dl/win.zip".into(),
+            },
+            ReleaseAsset {
+                name: "ScholarMind_1.0.1_macos_aarch64.sig".into(),
+                download_url: "https://dl/mac.sig".into(),
+            },
+            ReleaseAsset {
+                name: "latest.json".into(),
+                download_url: "https://dl/latest.json".into(),
+            },
+        ];
+
+        assert!(select_best_asset_for_platform(&assets, "macos", "aarch64").is_none());
+        assert!(select_best_asset_for_platform(&assets, "windows", "x86_64").is_none());
+
+        let mut with_real = assets;
+        with_real.push(ReleaseAsset {
+            name: "ScholarMind_1.0.1_aarch64.dmg".into(),
+            download_url: "https://dl/real.dmg".into(),
+        });
+        with_real.push(ReleaseAsset {
+            name: "ScholarMind_1.0.1_x64-setup.exe".into(),
+            download_url: "https://dl/real.exe".into(),
+        });
+        assert_eq!(
+            select_best_asset_for_platform(&with_real, "macos", "aarch64")
+                .unwrap()
+                .download_url,
+            "https://dl/real.dmg"
+        );
+        assert_eq!(
+            select_best_asset_for_platform(&with_real, "windows", "x86_64")
+                .unwrap()
+                .download_url,
+            "https://dl/real.exe"
+        );
+    }
+
     #[tokio::test]
-    async fn handles_unconfigured_24h_throttle_static_json_and_network_errors_gracefully() {
-        // 1. Unconfigured returns cleanly with 0 network calls
-        let client = MockFeedClient::ok(json!({}));
-        let unconf = check_for_updates(
-            &client,
+    async fn uses_default_official_feed_falls_back_to_github_api_and_handles_404_403_gracefully() {
+        // 1. Empty feed_url automatically uses DEFAULT_UPDATE_FEED_URL -> falls back to GitHub API on 404
+        let fallback_client = RoutingFeedClient::new(vec![
+            (DEFAULT_UPDATE_FEED_URL, Err(FeedFetchError::NotFound)),
+            (
+                FALLBACK_GITHUB_RELEASES_API_URL,
+                Ok(json!({
+                    "tag_name": "v1.2.0",
+                    "name": "ScholarMind v1.2.0",
+                    "body": "Official release",
+                    "html_url": "https://github.com/yudaleng/ScholarMind/releases/tag/v1.2.0",
+                    "assets": [
+                        { "name": "ScholarMind_1.2.0_aarch64.dmg", "browser_download_url": "https://github.com/yudaleng/ScholarMind/releases/download/v1.2.0/ScholarMind_1.2.0_aarch64.dmg" }
+                    ]
+                })),
+            ),
+        ]);
+        let res = check_for_updates(
+            &fallback_client,
             CheckUpdateParams {
-                current_version: "1.0.0",
+                current_version: "1.0.1",
                 feed_url: "   ",
                 auto_check_enabled: true,
                 last_checked_at: None,
                 now_ms: 1_000_000_000,
-                force: false,
+                force: true,
                 os: "macos",
                 arch: "aarch64",
             },
         )
         .await;
-        assert_eq!(unconf.status, "unconfigured");
-        assert_eq!(client.call_count(), 0);
+        assert_eq!(res.status, "update_available");
+        assert_eq!(res.latest_version.as_deref(), Some("1.2.0"));
+        assert_eq!(
+            fallback_client.urls(),
+            vec![
+                DEFAULT_UPDATE_FEED_URL.to_string(),
+                FALLBACK_GITHUB_RELEASES_API_URL.to_string()
+            ]
+        );
 
-        // 2. Within 24h non-forced check is throttled with 0 network calls
+        // 2. Both primary and fallback return 404 -> friendly `no_release` status (NOT red error!)
+        let no_rel_client = MockFeedClient::err(FeedFetchError::NotFound);
+        let no_rel = check_for_updates(
+            &no_rel_client,
+            CheckUpdateParams {
+                current_version: "1.0.1",
+                feed_url: "",
+                auto_check_enabled: true,
+                last_checked_at: None,
+                now_ms: 1_000_000_000,
+                force: true,
+                os: "macos",
+                arch: "aarch64",
+            },
+        )
+        .await;
+        assert_eq!(no_rel.status, "no_release");
+        assert!(no_rel.message.contains("尚未发布正式版本"));
+        assert_eq!(
+            no_rel.release_page_url.as_deref(),
+            Some(OFFICIAL_RELEASES_PAGE_URL)
+        );
+        assert_eq!(no_rel_client.call_count(), 2);
+
+        // 3. HTTP 403 rate limit -> friendly Chinese message with Releases page link
+        let rl_client = RoutingFeedClient::new(vec![
+            (DEFAULT_UPDATE_FEED_URL, Err(FeedFetchError::NotFound)),
+            (
+                FALLBACK_GITHUB_RELEASES_API_URL,
+                Err(FeedFetchError::RateLimited(
+                    "GitHub 接口触发访问频率限制（HTTP 403），请稍后再试或直接打开 GitHub Releases 页面查看".into(),
+                )),
+            ),
+        ]);
+        let rl = check_for_updates(
+            &rl_client,
+            CheckUpdateParams {
+                current_version: "1.0.1",
+                feed_url: "",
+                auto_check_enabled: true,
+                last_checked_at: None,
+                now_ms: 1_000_000_000,
+                force: true,
+                os: "windows",
+                arch: "x86_64",
+            },
+        )
+        .await;
+        assert_eq!(rl.status, "error");
+        assert!(rl.message.contains("频率限制"));
+        assert_eq!(
+            rl.release_page_url.as_deref(),
+            Some(OFFICIAL_RELEASES_PAGE_URL)
+        );
+
+        // 4. Within 24h non-forced check is throttled with 0 network calls
         let static_feed = MockFeedClient::ok(json!({
             "version": "1.1.0",
             "notes": "支持 Zotero 双向同步",
@@ -785,7 +1051,7 @@ mod tests {
         let throttled = check_for_updates(
             &static_feed,
             CheckUpdateParams {
-                current_version: "1.0.0",
+                current_version: "1.0.1",
                 feed_url: "https://example.org/latest.json",
                 auto_check_enabled: true,
                 last_checked_at: Some(1_000_000_000),
@@ -799,11 +1065,11 @@ mod tests {
         assert_eq!(throttled.status, "throttled");
         assert_eq!(static_feed.call_count(), 0);
 
-        // 3. Forced check bypasses 24h throttle and parses static latest.json
+        // 5. Forced check bypasses 24h throttle and parses static latest.json
         let available = check_for_updates(
             &static_feed,
             CheckUpdateParams {
-                current_version: "1.0.0",
+                current_version: "1.0.1",
                 feed_url: "https://example.org/latest.json",
                 auto_check_enabled: true,
                 last_checked_at: Some(1_000_000_000),
@@ -821,13 +1087,17 @@ mod tests {
             Some("https://example.org/dl/ScholarMind-1.1.0-arm64.dmg")
         );
         assert_eq!(static_feed.call_count(), 1);
+        assert_eq!(
+            static_feed.urls(),
+            vec!["https://example.org/latest.json".to_string()]
+        );
 
-        // 4. Network error degrades gracefully without crashing
-        let err_client = MockFeedClient::err("DNS lookup failed");
+        // 6. Network error degrades gracefully without crashing
+        let err_client = MockFeedClient::err(FeedFetchError::Other("DNS lookup failed".into()));
         let err_res = check_for_updates(
             &err_client,
             CheckUpdateParams {
-                current_version: "1.0.0",
+                current_version: "1.0.1",
                 feed_url: "https://example.org/latest.json",
                 auto_check_enabled: true,
                 last_checked_at: None,

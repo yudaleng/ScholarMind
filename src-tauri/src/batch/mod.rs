@@ -1,7 +1,7 @@
 pub mod clients;
 pub mod parsing;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,8 +20,8 @@ use crate::batch::parsing::{
 };
 use crate::db::{new_id, now_ms, repo, Database};
 use crate::easyscholar::{
-    count_uncached_project_journals, refresh_project_journal_metrics, EasyScholarClient,
-    EasyScholarRateLimiter,
+    count_uncached_project_journals, refresh_project_journal_metrics_with_progress,
+    EasyScholarClient, EasyScholarRateLimiter,
 };
 use crate::error::{AppError, AppResult};
 use crate::llm::presets::{lookup_siliconflow_pricing, preset_requires_api_key};
@@ -100,6 +100,8 @@ pub struct BatchRuntimeRegistry {
     active_runs: Arc<Mutex<HashMap<String, ActiveRunHandle>>>,
     snapshots: Arc<Mutex<HashMap<String, BatchProgressSnapshot>>>,
     logs: Arc<Mutex<HashMap<String, VecDeque<BatchLogEntry>>>>,
+    /// H6: Tracks failure reasons from reruns whose old succeeded `active_analysis_id` was preserved.
+    preserved_failures: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
 }
 
 impl BatchRuntimeRegistry {
@@ -112,6 +114,40 @@ impl BatchRuntimeRegistry {
             .lock()
             .map(|g| !g.is_empty())
             .unwrap_or(false)
+    }
+
+    pub fn active_project_ids(&self) -> Vec<String> {
+        self.active_runs
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_preserved_failures(&self, project_id: &str) {
+        if let Ok(mut guard) = self.preserved_failures.lock() {
+            guard.remove(project_id);
+        }
+    }
+
+    pub fn record_preserved_failure(&self, project_id: &str, reason: impl Into<String>) {
+        let trimmed = reason.into();
+        let key = if trimmed.trim().is_empty() {
+            "未知失败原因".to_string()
+        } else {
+            trimmed.trim().chars().take(80).collect::<String>()
+        };
+        if let Ok(mut guard) = self.preserved_failures.lock() {
+            let map = guard.entry(project_id.to_string()).or_default();
+            *map.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    pub fn get_preserved_failures(&self, project_id: &str) -> HashMap<String, usize> {
+        self.preserved_failures
+            .lock()
+            .ok()
+            .and_then(|g| g.get(project_id).cloned())
+            .unwrap_or_default()
     }
 
     pub fn register_run(&self, project_id: &str) -> AppResult<(CancellationToken, Arc<Mutex<Option<String>>>)> {
@@ -321,25 +357,31 @@ fn find_cross_project_succeeded_analysis(
     template_id: &str,
     template_version: i64,
 ) -> AppResult<Option<(String, bool)>> {
-    conn.query_row(
-        r#"
-        SELECT
-            id,
-            CASE WHEN title_zh IS NOT NULL OR abstract_zh IS NOT NULL THEN 1 ELSE 0 END AS has_trans
-        FROM analysis_results
-        WHERE paper_id = ?1
-          AND template_id = ?2
-          AND template_version = ?3
-          AND status = 'succeeded'
-          AND deleted_at IS NULL
-        ORDER BY has_trans DESC, updated_at DESC
-        LIMIT 1
-        "#,
-        params![paper_id, template_id, template_version],
-        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
-    )
-    .optional()
-    .map_err(Into::into)
+    repo::find_reusable_ai_analysis(conn, paper_id, template_id, template_version)
+}
+
+fn is_real_ai_succeeded(status: Option<&str>, provider_id: Option<&str>, model_id: Option<&str>) -> bool {
+    status == Some("succeeded")
+        && provider_id != Some("manual")
+        && model_id != Some("manual")
+}
+
+/// H6: Checks whether `project_papers.active_analysis_id` currently points to a real succeeded AI
+/// analysis row, so rerun failures/timeouts/pauses NEVER overwrite it.
+fn has_active_succeeded_ai_analysis(conn: &Connection, project_paper_id: &str) -> AppResult<bool> {
+    let row: Option<(String, Option<String>, String)> = conn
+        .query_row(
+            r#"
+            SELECT ar.status, ar.provider_id, ar.model_id
+            FROM project_papers pp
+            INNER JOIN analysis_results ar ON ar.id = pp.active_analysis_id AND ar.deleted_at IS NULL
+            WHERE pp.id = ?1 AND pp.deleted_at IS NULL
+            "#,
+            params![project_paper_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(s, p, m)| is_real_ai_succeeded(Some(&s), p.as_deref(), Some(&m))))
 }
 
 pub fn prepare_batch_analysis(
@@ -354,9 +396,9 @@ pub fn prepare_batch_analysis(
 
     let mut checks = Vec::new();
 
-    // Check 1: Template
+    // Check 1: Template (M6: allow reading frozen soft-deleted template snapshot)
     let template = match &project.template_id {
-        Some(tid) => templates::get_template(conn, tid).ok(),
+        Some(tid) => templates::get_template_including_deleted(conn, tid).ok(),
         None => None,
     };
     checks.push(BatchReadinessCheck {
@@ -365,11 +407,14 @@ pub fn prepare_batch_analysis(
         ok: template.is_some(),
         detail: template
             .as_ref()
-            .map(|t| format!("{} (v{}) · {} 个字段", t.name, t.version, t.fields.len()))
+            .map(|t| {
+                let deleted_tag = if t.is_deleted { " · 已删除只读快照" } else { "" };
+                format!("{} (v{}) · {} 个字段{}", t.name, t.version, t.fields.len(), deleted_tag)
+            })
             .unwrap_or_else(|| "尚未绑定有效的结构化提取模板".into()),
     });
 
-    // Check 2: Batch analysis model slot + provider + key
+    // Check 2: Batch analysis model slot + provider enabled + key (M13)
     let (provider_rec, model_id) = match &settings.batch_analysis_slot {
         Some(slot) => (
             repo::get_provider(conn, &slot.provider_id)?,
@@ -378,10 +423,13 @@ pub fn prepare_batch_analysis(
         None => (None, None),
     };
 
-    let model_ready = provider_rec.is_some() && model_id.as_deref().is_some_and(|m| !m.is_empty());
+    let provider_enabled = provider_rec.as_ref().is_some_and(|p| p.is_enabled);
+    let model_ready = provider_enabled && model_id.as_deref().is_some_and(|m| !m.is_empty());
     let key_ready = match &provider_rec {
-        Some(p) => !preset_requires_api_key(&p.preset, &p.base_url) || has_batch_provider_key,
-        None => false,
+        Some(p) if p.is_enabled => {
+            !preset_requires_api_key(&p.preset, &p.base_url) || has_batch_provider_key
+        }
+        _ => false,
     };
 
     checks.push(BatchReadinessCheck {
@@ -389,7 +437,10 @@ pub fn prepare_batch_analysis(
         label: "批量分析模型槽位".into(),
         ok: model_ready,
         detail: match (&provider_rec, &model_id) {
-            (Some(p), Some(m)) => format!("{} / {}", p.name, m),
+            (Some(p), _) if !p.is_enabled => {
+                format!("接入商「{}」已停用，请先启用或切换批量分析模型槽位", p.name)
+            }
+            (Some(p), Some(m)) if !m.is_empty() => format!("{} / {}", p.name, m),
             _ => "尚未在「设置 → 双模型槽位」中指定批量文献分析模型".into(),
         },
     });
@@ -397,10 +448,10 @@ pub fn prepare_batch_analysis(
         key: "provider_key".into(),
         label: "接入商密钥".into(),
         ok: key_ready,
-        detail: if key_ready {
-            "密钥已就绪（或本机免 Key）".into()
-        } else {
-            "批量分析槽位对应接入商未配置 API Key".into()
+        detail: match &provider_rec {
+            Some(p) if !p.is_enabled => format!("接入商「{}」当前已停用", p.name),
+            _ if key_ready => "密钥已就绪（或本机免 Key）".into(),
+            _ => "批量分析槽位对应接入商未配置 API Key".into(),
         },
     });
     checks.push(BatchReadinessCheck {
@@ -439,7 +490,12 @@ pub fn prepare_batch_analysis(
             ar.template_id,
             ar.template_version,
             ar.title_zh,
-            ar.abstract_zh
+            ar.abstract_zh,
+            ar.edited_title_zh,
+            ar.edited_abstract_zh,
+            ar.project_id,
+            ar.provider_id,
+            ar.model_id
         FROM project_papers pp
         INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
         LEFT JOIN analysis_results ar ON ar.id = pp.active_analysis_id AND ar.deleted_at IS NULL
@@ -489,6 +545,11 @@ pub fn prepare_batch_analysis(
             r.get::<_, Option<i64>>(13)?,
             r.get::<_, Option<String>>(14)?,
             r.get::<_, Option<String>>(15)?,
+            r.get::<_, Option<String>>(16)?,
+            r.get::<_, Option<String>>(17)?,
+            r.get::<_, Option<String>>(18)?,
+            r.get::<_, Option<String>>(19)?,
+            r.get::<_, Option<String>>(20)?,
         ))
     })?;
 
@@ -510,6 +571,11 @@ pub fn prepare_batch_analysis(
             ar_tpl_ver,
             ar_title_zh,
             ar_abstract_zh,
+            ar_edited_title_zh,
+            ar_edited_abstract_zh,
+            ar_project_id,
+            ar_provider_id,
+            ar_model_id,
         ) = row?;
 
         total_papers += 1;
@@ -517,12 +583,25 @@ pub fn prepare_batch_analysis(
         let same_template = template.as_ref().is_some_and(|t| {
             ar_tpl_id.as_deref() == Some(t.id.as_str()) && ar_tpl_ver == Some(t.version)
         });
+        let is_ai_succeeded = is_real_ai_succeeded(
+            ar_status.as_deref(),
+            ar_provider_id.as_deref(),
+            ar_model_id.as_deref(),
+        );
+        let is_owned_by_project = !reused_flag && ar_project_id.as_deref() == Some(project_id);
 
+        // H6 + H2: Consider project-owned manual translations when checking missing translations,
+        // while never reading foreign projects' private edited translations.
         let has_existing_translation =
             ar_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || ar_abstract_zh.as_deref().is_some_and(|s| !s.trim().is_empty());
+                || ar_abstract_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || (is_owned_by_project
+                    && (ar_edited_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || ar_edited_abstract_zh
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())));
 
-        if same_template && ar_status.as_deref() == Some("succeeded") {
+        if same_template && is_ai_succeeded {
             if !has_existing_translation {
                 missing_translation_count += 1;
             }
@@ -541,16 +620,23 @@ pub fn prepare_batch_analysis(
             continue;
         }
 
-        // Check if another project already has a succeeded analysis for this (paper, template, version)
-        if !(same_template && ar_status.as_deref() == Some("succeeded")) {
+        // Check if another project already has a succeeded AI analysis for this (paper, template, version)
+        if !(same_template && is_ai_succeeded) {
             if let Some(t) = &template {
                 if let Some((_, cache_has_trans)) =
                     find_cross_project_succeeded_analysis(conn, &paper_id, &t.id, t.version)?
                 {
-                    if !cache_has_trans {
+                    // If user already manually translated on a `manual_only` row, count translation as present
+                    let effective_has_trans = cache_has_trans
+                        || (is_owned_by_project
+                            && (ar_edited_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                || ar_edited_abstract_zh
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())));
+                    if !effective_has_trans {
                         missing_translation_count += 1;
                     }
-                    if !(rerun_missing_translation && !cache_has_trans) {
+                    if !(rerun_missing_translation && !effective_has_trans) {
                         cross_project_cache_hits += 1;
                         continue;
                     }
@@ -766,8 +852,9 @@ async fn execute_batch_pipeline_inner(
     pause_reason_slot: Arc<Mutex<Option<String>>>,
 ) -> AppResult<BatchProgressSnapshot> {
     let project_id = config.project_id.clone();
+    runtime.clear_preserved_failures(&project_id);
 
-    // Load project + bound template
+    // Load project + bound template (M6: allow frozen soft-deleted template snapshot)
     let pid_load = project_id.clone();
     let (project, template) = db
         .run(move |conn| {
@@ -776,7 +863,7 @@ async fn execute_batch_pipeline_inner(
                 .template_id
                 .as_deref()
                 .ok_or_else(|| AppError::Validation("该项目尚未绑定分析模板".into()))?;
-            let tpl = templates::get_template(conn, tid)?;
+            let tpl = templates::get_template_including_deleted(conn, tid)?;
             Ok((proj, tpl))
         })
         .await?;
@@ -836,7 +923,25 @@ async fn execute_batch_pipeline_inner(
             );
             sink.emit_log(&project_id, &entry);
 
-            match refresh_project_journal_metrics(
+            // M2: Push real-time progress after EVERY journal (cache hit or API fetch)
+            let snap_base = Arc::new(Mutex::new(snapshot.clone()));
+            let rt_cb = runtime.clone();
+            let sink_cb = Arc::clone(&sink);
+            let snap_cb = Arc::clone(&snap_base);
+            let progress_cb = move |p: crate::easyscholar::JournalMetricsProgressUpdate| {
+                if let Ok(mut s) = snap_cb.lock() {
+                    s.status = "running".into();
+                    s.active_stage = "metrics".into();
+                    s.metrics_total = p.total_unique_journals;
+                    s.metrics_done = p.processed;
+                    s.current_paper_title = Some(format!("期刊指标：{}", p.current_journal));
+                    s.logs = rt_cb.get_logs(&s.project_id);
+                    rt_cb.update_snapshot(s.clone());
+                    sink_cb.emit_progress(&s);
+                }
+            };
+
+            match refresh_project_journal_metrics_with_progress(
                 db,
                 easyscholar_client.as_ref(),
                 &easyscholar_limiter,
@@ -844,12 +949,15 @@ async fn execute_batch_pipeline_inner(
                 es_key_opt,
                 false,
                 Some(&token),
+                Some(&progress_cb),
             )
             .await
             {
                 Ok(m_res) => {
                     snapshot.metrics_total = m_res.total_unique_journals;
-                    snapshot.metrics_done = m_res.cache_hits + m_res.fetched_from_api;
+                    snapshot.metrics_done =
+                        m_res.cache_hits + m_res.fetched_from_api + m_res.failed_or_missing;
+                    snapshot.current_paper_title = None;
                     let entry = runtime.push_log(
                         &project_id,
                         "info",
@@ -879,6 +987,42 @@ async fn execute_batch_pipeline_inner(
         sink.emit_progress(&snapshot);
     } else {
         snapshot.metrics_skipped = true;
+    }
+
+    // M2: Immediately intercept cancellation after Stage 1 so paused tasks NEVER proceed into Stage 2
+    // or mistakenly transition to `completed`!
+    if token.is_cancelled() {
+        let final_pause_reason = pause_reason_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "user_paused".to_string());
+        let pid_pause = project_id.clone();
+        let pr_db = final_pause_reason.clone();
+        db.run(move |conn| {
+            conn.execute(
+                "UPDATE projects SET status = 'paused', pause_reason = ?2, updated_at = ?3 WHERE id = ?1",
+                params![pid_pause, pr_db, now_ms()],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let entry = runtime.push_log(
+            &project_id,
+            "warn",
+            "metrics",
+            format!("阶段一已暂停（原因：{final_pause_reason}），已中止进入阶段二 AI 分析"),
+        );
+        sink.emit_log(&project_id, &entry);
+        let mut final_snap = build_db_snapshot(db, runtime, &project_id).await?;
+        final_snap.status = "paused".into();
+        final_snap.pause_reason = Some(final_pause_reason);
+        final_snap.active_stage = "idle".into();
+        final_snap.current_paper_title = None;
+        final_snap.logs = runtime.get_logs(&project_id);
+        runtime.update_snapshot(final_snap.clone());
+        sink.emit_state(&final_snap);
+        return Ok(final_snap);
     }
 
     // ── Stage 2: Cross-project cache binding & target queue selection ──────
@@ -917,6 +1061,8 @@ async fn execute_batch_pipeline_inner(
     snapshot.active_stage = "analysis".into();
     snapshot.analysis_total = queue_len;
     snapshot.analysis_done = 0;
+    snapshot.run_queue_total = queue_len;
+    snapshot.run_queue_done = 0;
     runtime.update_snapshot(snapshot.clone());
     sink.emit_progress(&snapshot);
 
@@ -1055,7 +1201,7 @@ async fn execute_batch_pipeline_inner(
                 let tid = tpl_id_c.clone();
                 let prov_id = provider_id_c.clone();
                 let mod_id = model_id_c.clone();
-                let _ = db_c
+                let preserved = db_c
                     .run(move |conn| {
                         persist_terminal_failure(
                             conn,
@@ -1073,7 +1219,11 @@ async fn execute_batch_pipeline_inner(
                             "标题、题录与摘要均为空，无法分析",
                         )
                     })
-                    .await;
+                    .await
+                    .unwrap_or(false);
+                if preserved {
+                    runtime_c.record_preserved_failure(&pid_c, "标题、题录与摘要均为空，无法分析");
+                }
                 let entry = runtime_c.push_log(
                     &pid_c,
                     "warn",
@@ -1176,10 +1326,11 @@ async fn execute_batch_pipeline_inner(
                 let outcome = tokio::select! {
                     _ = token_c.cancelled() => {
                         // In-flight request cancelled -> mark unknown_billed because request was already sent!
+                        // H6: NEVER overwrite `project_papers.active_analysis_id` if a succeeded AI result exists.
                         let aid = analysis_id.clone();
                         let pp_id = paper.project_paper_id.clone();
                         let att = attempts;
-                        let _ = db_c
+                        let preserved = db_c
                             .run(move |conn| {
                                 let now = now_ms();
                                 let tx = conn.transaction()?;
@@ -1187,14 +1338,24 @@ async fn execute_batch_pipeline_inner(
                                     "UPDATE analysis_results SET status = 'unknown_billed', attempts = ?2, error_code = 'PAUSED_IN_FLIGHT', error_message = '任务暂停时该请求已在途中，结果未知且可能已计费', updated_at = ?3 WHERE id = ?1",
                                     params![aid, att, now],
                                 )?;
-                                tx.execute(
-                                    "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
-                                    params![pp_id, aid, now],
-                                )?;
+                                let preserve_old = has_active_succeeded_ai_analysis(&tx, &pp_id)?;
+                                if !preserve_old {
+                                    tx.execute(
+                                        "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+                                        params![pp_id, aid, now],
+                                    )?;
+                                }
                                 tx.commit()?;
-                                Ok(())
+                                Ok(preserve_old)
                             })
-                            .await;
+                            .await
+                            .unwrap_or(false);
+                        if preserved {
+                            runtime_c.record_preserved_failure(
+                                &pid_c,
+                                "重跑中断（已保留原成功结果）：任务暂停时该请求已在途中",
+                            );
+                        }
                         break;
                     }
                     res = client_c.complete(call_req) => res,
@@ -1203,16 +1364,14 @@ async fn execute_batch_pipeline_inner(
                 match outcome {
                     Ok(success) => {
                         let mut parsed = parse_three_tier_json(&success.content);
-                        let (title_zh, abstract_zh) = match parsed.structured.as_mut() {
-                            Some(map) => {
-                                let extracted = extract_translation_fields(map, has_abstract);
-                                if include_translation {
-                                    extracted
-                                } else {
-                                    (None, None)
-                                }
+                        // H8: Only extract & remove reserved translation keys when translation is enabled!
+                        let (title_zh, abstract_zh) = if include_translation {
+                            match parsed.structured.as_mut() {
+                                Some(map) => extract_translation_fields(map, has_abstract),
+                                None => (None, None),
                             }
-                            None => (None, None),
+                        } else {
+                            (None, None)
                         };
                         let p_tok = if success.prompt_tokens > 0 {
                             success.prompt_tokens
@@ -1225,6 +1384,7 @@ async fn execute_batch_pipeline_inner(
                             estimate_tokens(&success.content)
                         };
                         let cost_val = estimate_cost(pricing_c.as_ref(), p_tok, c_tok).unwrap_or(0.0);
+                        let cost_currency = pricing_c.as_ref().map(|p| p.currency.clone());
 
                         let structured_str = parsed
                             .structured
@@ -1232,7 +1392,8 @@ async fn execute_batch_pipeline_inner(
                             .and_then(|m| serde_json::to_string(m).ok());
                         let parse_warn = parsed.parse_warning.clone();
 
-                        // Single SQLite transaction: save analysis_results (with translations) + bind project_papers + update project token/cost totals!
+                        // Single SQLite transaction: save analysis_results (with translations & inherited
+                        // project-owned manual edits for H1/H6!) + bind project_papers + update project token/cost totals!
                         let aid = analysis_id.clone();
                         let pp_id = paper.project_paper_id.clone();
                         let pid_tx = pid_c.clone();
@@ -1242,6 +1403,27 @@ async fn execute_batch_pipeline_inner(
                             .run(move |conn| {
                                 let now = now_ms();
                                 let tx = conn.transaction()?;
+
+                                // H1 + H6: Inherit current project's own manual edits (from `manual_only`
+                                // or previous project-owned row) so user edits are NEVER clobbered!
+                                // H2: Only inherit when `pp.reused_from_cache == 0 AND ar.project_id == pid_tx`.
+                                let inherited_edits: Option<(Option<String>, Option<String>, Option<String>)> = tx
+                                    .query_row(
+                                        r#"
+                                        SELECT ar.edited_json, ar.edited_title_zh, ar.edited_abstract_zh
+                                        FROM project_papers pp
+                                        INNER JOIN analysis_results ar ON ar.id = pp.active_analysis_id AND ar.deleted_at IS NULL
+                                        WHERE pp.id = ?1
+                                          AND pp.reused_from_cache = 0
+                                          AND ar.project_id = ?2
+                                        "#,
+                                        params![pp_id, pid_tx],
+                                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                    )
+                                    .optional()?;
+                                let (inh_edited_json, inh_edited_title_zh, inh_edited_abstract_zh) =
+                                    inherited_edits.unwrap_or((None, None, None));
+
                                 tx.execute(
                                     r#"
                                     UPDATE analysis_results
@@ -1249,15 +1431,19 @@ async fn execute_batch_pipeline_inner(
                                         attempts = ?2,
                                         raw_response = ?3,
                                         structured_json = ?4,
-                                        title_zh = ?5,
-                                        abstract_zh = ?6,
-                                        prompt_tokens = ?7,
-                                        completion_tokens = ?8,
-                                        estimated_cost_usd = ?9,
+                                        edited_json = COALESCE(?5, edited_json),
+                                        title_zh = ?6,
+                                        abstract_zh = ?7,
+                                        edited_title_zh = COALESCE(?8, edited_title_zh),
+                                        edited_abstract_zh = COALESCE(?9, edited_abstract_zh),
+                                        prompt_tokens = ?10,
+                                        completion_tokens = ?11,
+                                        estimated_cost_usd = ?12,
+                                        cost_currency = ?13,
                                         error_code = NULL,
-                                        error_message = ?10,
+                                        error_message = ?14,
                                         next_retry_at = NULL,
-                                        updated_at = ?11
+                                        updated_at = ?15
                                     WHERE id = ?1
                                     "#,
                                     params![
@@ -1265,11 +1451,15 @@ async fn execute_batch_pipeline_inner(
                                         att,
                                         raw_resp,
                                         structured_str,
+                                        inh_edited_json,
                                         title_zh,
                                         abstract_zh,
+                                        inh_edited_title_zh,
+                                        inh_edited_abstract_zh,
                                         p_tok as i64,
                                         c_tok as i64,
                                         cost_val,
+                                        cost_currency,
                                         parse_warn,
                                         now,
                                     ],
@@ -1321,7 +1511,7 @@ async fn execute_batch_pipeline_inner(
                         let att = attempts;
                         let code_c = code.clone();
                         let msg_c = message.clone();
-                        let _ = db_c
+                        let preserved = db_c
                             .run(move |conn| {
                                 let now = now_ms();
                                 let tx = conn.transaction()?;
@@ -1329,14 +1519,22 @@ async fn execute_batch_pipeline_inner(
                                     "UPDATE analysis_results SET status = 'failed', attempts = ?2, error_code = ?3, error_message = ?4, updated_at = ?5 WHERE id = ?1",
                                     params![aid, att, code_c, msg_c, now],
                                 )?;
-                                tx.execute(
-                                    "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
-                                    params![pp_id, aid, now],
-                                )?;
+                                // H6: Preserve prior succeeded AI analysis on rerun failure!
+                                let preserve_old = has_active_succeeded_ai_analysis(&tx, &pp_id)?;
+                                if !preserve_old {
+                                    tx.execute(
+                                        "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+                                        params![pp_id, aid, now],
+                                    )?;
+                                }
                                 tx.commit()?;
-                                Ok(())
+                                Ok(preserve_old)
                             })
-                            .await;
+                            .await
+                            .unwrap_or(false);
+                        if preserved {
+                            runtime_c.record_preserved_failure(&pid_c, format!("重跑失败（已保留原结果）：{message}"));
+                        }
 
                         let entry = runtime_c.push_log(
                             &pid_c,
@@ -1353,7 +1551,7 @@ async fn execute_batch_pipeline_inner(
                         let pp_id = paper.project_paper_id.clone();
                         let att = attempts;
                         let msg_c = message.clone();
-                        let _ = db_c
+                        let preserved = db_c
                             .run(move |conn| {
                                 let now = now_ms();
                                 let tx = conn.transaction()?;
@@ -1361,14 +1559,22 @@ async fn execute_batch_pipeline_inner(
                                     "UPDATE analysis_results SET status = 'unknown_billed', attempts = ?2, error_code = 'REQUEST_TIMEOUT', error_message = ?3, updated_at = ?4 WHERE id = ?1",
                                     params![aid, att, msg_c, now],
                                 )?;
-                                tx.execute(
-                                    "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
-                                    params![pp_id, aid, now],
-                                )?;
+                                // H6: Preserve prior succeeded AI analysis on rerun timeout!
+                                let preserve_old = has_active_succeeded_ai_analysis(&tx, &pp_id)?;
+                                if !preserve_old {
+                                    tx.execute(
+                                        "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+                                        params![pp_id, aid, now],
+                                    )?;
+                                }
                                 tx.commit()?;
-                                Ok(())
+                                Ok(preserve_old)
                             })
-                            .await;
+                            .await
+                            .unwrap_or(false);
+                        if preserved {
+                            runtime_c.record_preserved_failure(&pid_c, format!("重跑超时（已保留原结果）：{message}"));
+                        }
 
                         let entry = runtime_c.push_log(
                             &pid_c,
@@ -1417,11 +1623,11 @@ async fn execute_batch_pipeline_inner(
                                 _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
                             };
                             if cancelled_during_backoff {
-                                // P1-2: Never leave an orphan 'running' row in analysis_results when paused during backoff
+                                // P1-2 + H6: Never leave an orphan 'running' row, and preserve old succeeded result!
                                 let aid = analysis_id.clone();
                                 let pp_id = paper.project_paper_id.clone();
                                 let att = attempts;
-                                let _ = db_c
+                                let preserved = db_c
                                     .run(move |conn| {
                                         let now = now_ms();
                                         let tx = conn.transaction()?;
@@ -1429,14 +1635,24 @@ async fn execute_batch_pipeline_inner(
                                             "UPDATE analysis_results SET status = 'failed', attempts = ?2, error_code = 'PAUSED_DURING_BACKOFF', error_message = '退避重试等待期间任务已暂停，可一键继续重跑', next_retry_at = NULL, updated_at = ?3 WHERE id = ?1",
                                             params![aid, att, now],
                                         )?;
-                                        tx.execute(
-                                            "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
-                                            params![pp_id, aid, now],
-                                        )?;
+                                        let preserve_old = has_active_succeeded_ai_analysis(&tx, &pp_id)?;
+                                        if !preserve_old {
+                                            tx.execute(
+                                                "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+                                                params![pp_id, aid, now],
+                                            )?;
+                                        }
                                         tx.commit()?;
-                                        Ok(())
+                                        Ok(preserve_old)
                                     })
-                                    .await;
+                                    .await
+                                    .unwrap_or(false);
+                                if preserved {
+                                    runtime_c.record_preserved_failure(
+                                        &pid_c,
+                                        "重跑在退避等待期间已暂停（已保留原成功结果）",
+                                    );
+                                }
                                 break;
                             }
                             continue;
@@ -1448,7 +1664,8 @@ async fn execute_batch_pipeline_inner(
                         let att = attempts;
                         let code_c = err.code().to_string();
                         let msg_c = format!("重试 {MAX_RETRIES} 次后仍失败：{}", err.message());
-                        let _ = db_c
+                        let msg_for_log = msg_c.clone();
+                        let preserved = db_c
                             .run(move |conn| {
                                 let now = now_ms();
                                 let tx = conn.transaction()?;
@@ -1456,14 +1673,22 @@ async fn execute_batch_pipeline_inner(
                                     "UPDATE analysis_results SET status = 'failed', attempts = ?2, error_code = ?3, error_message = ?4, next_retry_at = NULL, updated_at = ?5 WHERE id = ?1",
                                     params![aid, att, code_c, msg_c, now],
                                 )?;
-                                tx.execute(
-                                    "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
-                                    params![pp_id, aid, now],
-                                )?;
+                                // H6: Preserve prior succeeded AI analysis on rerun failure!
+                                let preserve_old = has_active_succeeded_ai_analysis(&tx, &pp_id)?;
+                                if !preserve_old {
+                                    tx.execute(
+                                        "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+                                        params![pp_id, aid, now],
+                                    )?;
+                                }
                                 tx.commit()?;
-                                Ok(())
+                                Ok(preserve_old)
                             })
-                            .await;
+                            .await
+                            .unwrap_or(false);
+                        if preserved {
+                            runtime_c.record_preserved_failure(&pid_c, format!("重跑失败（已保留原结果）：{msg_for_log}"));
+                        }
 
                         let entry = runtime_c.push_log(
                             &pid_c,
@@ -1479,7 +1704,7 @@ async fn execute_batch_pipeline_inner(
                         let pp_id = paper.project_paper_id.clone();
                         let att = attempts;
                         let msg_c = message.clone();
-                        let _ = db_c
+                        let preserved = db_c
                             .run(move |conn| {
                                 let now = now_ms();
                                 let tx = conn.transaction()?;
@@ -1487,14 +1712,22 @@ async fn execute_batch_pipeline_inner(
                                     "UPDATE analysis_results SET status = 'failed', attempts = ?2, error_code = 'BAD_RESPONSE', error_message = ?3, updated_at = ?4 WHERE id = ?1",
                                     params![aid, att, msg_c, now],
                                 )?;
-                                tx.execute(
-                                    "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
-                                    params![pp_id, aid, now],
-                                )?;
+                                // H6: Preserve prior succeeded AI analysis on rerun bad response!
+                                let preserve_old = has_active_succeeded_ai_analysis(&tx, &pp_id)?;
+                                if !preserve_old {
+                                    tx.execute(
+                                        "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+                                        params![pp_id, aid, now],
+                                    )?;
+                                }
                                 tx.commit()?;
-                                Ok(())
+                                Ok(preserve_old)
                             })
-                            .await;
+                            .await
+                            .unwrap_or(false);
+                        if preserved {
+                            runtime_c.record_preserved_failure(&pid_c, format!("重跑失败（已保留原结果）：{message}"));
+                        }
 
                         let entry = runtime_c.push_log(
                             &pid_c,
@@ -1514,6 +1747,8 @@ async fn execute_batch_pipeline_inner(
                 snap.active_stage = "analysis".into();
                 snap.analysis_total = queue_len;
                 snap.analysis_done = finished_now;
+                snap.run_queue_total = queue_len;
+                snap.run_queue_done = finished_now;
                 snap.current_paper_title = Some(paper_title);
                 runtime_c.update_snapshot(snap.clone());
                 sink_c.emit_progress(&snap);
@@ -1561,6 +1796,8 @@ async fn execute_batch_pipeline_inner(
     final_snap.active_stage = "idle".into();
     final_snap.analysis_total = queue_len;
     final_snap.analysis_done = done_counter.load(Ordering::SeqCst);
+    final_snap.run_queue_total = queue_len;
+    final_snap.run_queue_done = final_snap.analysis_done;
     final_snap.current_paper_title = None;
     let entry = runtime.push_log(
         &project_id,
@@ -1630,7 +1867,7 @@ fn persist_terminal_failure(
     attempts: i64,
     error_code: &str,
     error_message: &str,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let now = now_ms();
     let tx = conn.transaction()?;
     tx.execute(
@@ -1657,12 +1894,16 @@ fn persist_terminal_failure(
             now,
         ],
     )?;
-    tx.execute(
-        "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
-        params![project_paper_id, analysis_id, now],
-    )?;
+    // H6: Preserve prior succeeded AI analysis if present.
+    let preserve_old = has_active_succeeded_ai_analysis(&tx, project_paper_id)?;
+    if !preserve_old {
+        tx.execute(
+            "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+            params![project_paper_id, analysis_id, now],
+        )?;
+    }
     tx.commit()?;
-    Ok(())
+    Ok(preserve_old)
 }
 
 fn select_and_bind_target_queue(
@@ -1693,7 +1934,14 @@ fn select_and_bind_target_queue(
             ar.template_id,
             ar.template_version,
             ar.title_zh,
-            ar.abstract_zh
+            ar.abstract_zh,
+            ar.edited_json,
+            ar.edited_title_zh,
+            ar.edited_abstract_zh,
+            ar.project_id,
+            ar.provider_id,
+            ar.model_id,
+            pp.reused_from_cache
         FROM project_papers pp
         INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
         LEFT JOIN analysis_results ar ON ar.id = pp.active_analysis_id AND ar.deleted_at IS NULL
@@ -1710,8 +1958,21 @@ fn select_and_bind_target_queue(
             let j_abbr: Option<String> = r.get(5)?;
             let ar_title_zh: Option<String> = r.get(13)?;
             let ar_abstract_zh: Option<String> = r.get(14)?;
+            let ar_edited_json: Option<String> = r.get(15)?;
+            let ar_edited_title_zh: Option<String> = r.get(16)?;
+            let ar_edited_abstract_zh: Option<String> = r.get(17)?;
+            let ar_project_id: Option<String> = r.get(18)?;
+            let ar_provider_id: Option<String> = r.get(19)?;
+            let ar_model_id: Option<String> = r.get(20)?;
+            let reused_flag = r.get::<_, i64>(21)? != 0;
+            let is_owned = !reused_flag && ar_project_id.as_deref() == Some(project_id);
             let has_trans = ar_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || ar_abstract_zh.as_deref().is_some_and(|s| !s.trim().is_empty());
+                || ar_abstract_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || (is_owned
+                    && (ar_edited_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || ar_edited_abstract_zh
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())));
             Ok((
                 QueuedPaperRow {
                     project_paper_id: r.get(0)?,
@@ -1728,6 +1989,10 @@ fn select_and_bind_target_queue(
                 r.get::<_, Option<String>>(11)?,
                 r.get::<_, Option<i64>>(12)?,
                 has_trans,
+                is_owned,
+                ar_provider_id,
+                ar_model_id,
+                (ar_edited_json, ar_edited_title_zh, ar_edited_abstract_zh),
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1736,9 +2001,35 @@ fn select_and_bind_target_queue(
     let mut queue = Vec::new();
     let mut newly_cached = 0usize;
 
-    for (row, ar_status, ar_tpl_id, ar_tpl_ver, has_trans) in rows {
+    for (
+        row,
+        ar_status,
+        ar_tpl_id,
+        ar_tpl_ver,
+        has_trans,
+        is_owned,
+        ar_provider_id,
+        ar_model_id,
+        (owned_edited_json, owned_edited_title_zh, owned_edited_abstract_zh),
+    ) in rows
+    {
         let same_tpl =
             ar_tpl_id.as_deref() == Some(template_id) && ar_tpl_ver == Some(template_version);
+        let is_ai_succeeded = is_real_ai_succeeded(
+            ar_status.as_deref(),
+            ar_provider_id.as_deref(),
+            ar_model_id.as_deref(),
+        );
+        let has_owned_manual_edits = is_owned
+            && (owned_edited_json.as_deref().is_some_and(|s| {
+                let t = s.trim();
+                !t.is_empty() && t != "null" && t != "{}"
+            }) || owned_edited_title_zh
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || owned_edited_abstract_zh
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()));
 
         match mode {
             BatchTargetMode::ForceSinglePaper(target_pid) => {
@@ -1761,21 +2052,111 @@ fn select_and_bind_target_queue(
                 if same_tpl && ar_status.as_deref() == Some("unknown_billed") {
                     continue;
                 }
-                if same_tpl && ar_status.as_deref() == Some("succeeded") {
+                // H1: Only skip real AI `succeeded` rows (NEVER `manual_only`!)
+                if same_tpl && is_ai_succeeded {
                     if rerun_missing_translation && !has_trans {
                         queue.push(row);
                     }
                     continue;
                 }
 
-                // Auto-bind cross-project same-template succeeded cache (preferring translated rows)
+                // Auto-bind cross-project same-template succeeded AI cache (preferring translated rows)
                 if let Some((cached_id, cache_has_trans)) = find_cross_project_succeeded_analysis(
                     &tx,
                     &row.paper_id,
                     template_id,
                     template_version,
                 )? {
-                    if !(rerun_missing_translation && !cache_has_trans) {
+                    let effective_has_trans = cache_has_trans || has_trans;
+                    if !(rerun_missing_translation && !effective_has_trans) {
+                        if has_owned_manual_edits {
+                            struct CachedAnalysisCopy {
+                                provider_id: Option<String>,
+                                model_id: String,
+                                attempts: i64,
+                                raw_response: Option<String>,
+                                structured_json: Option<String>,
+                                title_zh: Option<String>,
+                                abstract_zh: Option<String>,
+                                prompt_tokens: i64,
+                                completion_tokens: i64,
+                                estimated_cost_usd: f64,
+                                cost_currency: Option<String>,
+                            }
+                            // H1: Merge cached AI originals with this project's existing manual edits via CoW!
+                            let src: Option<CachedAnalysisCopy> = tx
+                                .query_row(
+                                    r#"
+                                    SELECT provider_id, model_id, attempts, raw_response,
+                                           structured_json, title_zh, abstract_zh,
+                                           prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency
+                                    FROM analysis_results
+                                    WHERE id = ?1 AND deleted_at IS NULL
+                                    "#,
+                                    params![cached_id],
+                                    |r| {
+                                        Ok(CachedAnalysisCopy {
+                                            provider_id: r.get(0)?,
+                                            model_id: r.get(1)?,
+                                            attempts: r.get(2)?,
+                                            raw_response: r.get(3)?,
+                                            structured_json: r.get(4)?,
+                                            title_zh: r.get(5)?,
+                                            abstract_zh: r.get(6)?,
+                                            prompt_tokens: r.get(7)?,
+                                            completion_tokens: r.get(8)?,
+                                            estimated_cost_usd: r.get(9)?,
+                                            cost_currency: r.get(10)?,
+                                        })
+                                    },
+                                )
+                                .optional()?;
+                            if let Some(s) = src {
+                                let merged_aid = new_id();
+                                tx.execute(
+                                    r#"
+                                    INSERT INTO analysis_results (
+                                        id, paper_id, project_id, template_id, template_version,
+                                        provider_id, model_id, status, attempts,
+                                        raw_response, structured_json, edited_json,
+                                        title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
+                                        prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency,
+                                        created_at, updated_at, deleted_at
+                                    )
+                                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'succeeded', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, NULL)
+                                    "#,
+                                    params![
+                                        merged_aid,
+                                        row.paper_id,
+                                        project_id,
+                                        template_id,
+                                        template_version,
+                                        s.provider_id,
+                                        s.model_id,
+                                        s.attempts,
+                                        s.raw_response,
+                                        s.structured_json,
+                                        owned_edited_json,
+                                        s.title_zh,
+                                        s.abstract_zh,
+                                        owned_edited_title_zh,
+                                        owned_edited_abstract_zh,
+                                        s.prompt_tokens,
+                                        s.completion_tokens,
+                                        s.estimated_cost_usd,
+                                        s.cost_currency,
+                                        now,
+                                    ],
+                                )?;
+                                tx.execute(
+                                    "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 0, updated_at = ?3 WHERE id = ?1",
+                                    params![row.project_paper_id, merged_aid, now],
+                                )?;
+                                newly_cached += 1;
+                                continue;
+                            }
+                        }
+
                         tx.execute(
                             "UPDATE project_papers SET active_analysis_id = ?2, reused_from_cache = 1, updated_at = ?3 WHERE id = ?1",
                             params![row.project_paper_id, cached_id, now],
@@ -1810,11 +2191,34 @@ pub async fn build_db_snapshot(
         snap.metrics_skipped = live.metrics_skipped;
         snap.analysis_total = live.analysis_total;
         snap.analysis_done = live.analysis_done;
+        snap.run_queue_total = live.run_queue_total;
+        snap.run_queue_done = live.run_queue_done;
         snap.current_paper_title = live.current_paper_title;
         snap.logs = live.logs;
     } else {
         snap.logs = runtime.get_logs(project_id);
     }
+
+    // H6: Merge in-run preserved rerun failure reasons so they remain visible in failure summaries
+    let preserved_failures = runtime.get_preserved_failures(project_id);
+    if !preserved_failures.is_empty() {
+        let mut merged: HashMap<String, usize> = snap
+            .top_failure_reasons
+            .into_iter()
+            .map(|f| (f.reason, f.count))
+            .collect();
+        for (reason, count) in preserved_failures {
+            *merged.entry(reason).or_insert(0) += count;
+        }
+        let mut combined: Vec<FailureReasonCount> = merged
+            .into_iter()
+            .map(|(reason, count)| FailureReasonCount { reason, count })
+            .collect();
+        combined.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.reason.cmp(&b.reason)));
+        combined.truncate(5);
+        snap.top_failure_reasons = combined;
+    }
+
     Ok(snap)
 }
 
@@ -1836,7 +2240,7 @@ pub fn query_project_batch_snapshot(
 
     let mut stmt = conn.prepare(
         r#"
-        SELECT pp.reused_from_cache, ar.status, ar.error_message
+        SELECT pp.reused_from_cache, ar.status, ar.error_message, ar.provider_id, ar.model_id
         FROM project_papers pp
         INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
         LEFT JOIN analysis_results ar ON ar.id = pp.active_analysis_id AND ar.deleted_at IS NULL
@@ -1844,6 +2248,7 @@ pub fn query_project_batch_snapshot(
         "#,
     )?;
 
+    let mut project_total_papers = 0usize;
     let mut succeeded_count = 0usize;
     let mut cached_count = 0usize;
     let mut failed_count = 0usize;
@@ -1855,19 +2260,23 @@ pub fn query_project_batch_snapshot(
             r.get::<_, i64>(0)? != 0,
             r.get::<_, Option<String>>(1)?,
             r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
         ))
     })?;
 
     for row in rows {
-        let (reused, st, err_msg) = row?;
-        match st.as_deref() {
-            Some("succeeded") => {
-                if reused {
-                    cached_count += 1;
-                } else {
-                    succeeded_count += 1;
-                }
+        let (reused, st, err_msg, provider_id, model_id) = row?;
+        project_total_papers += 1;
+        if is_real_ai_succeeded(st.as_deref(), provider_id.as_deref(), model_id.as_deref()) {
+            if reused {
+                cached_count += 1;
+            } else {
+                succeeded_count += 1;
             }
+            continue;
+        }
+        match st.as_deref() {
             Some("failed") => {
                 failed_count += 1;
                 let key = err_msg
@@ -1892,11 +2301,22 @@ pub fn query_project_batch_snapshot(
     top_failure_reasons.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.reason.cmp(&b.reason)));
     top_failure_reasons.truncate(5);
 
+    let cost_by_currency: BTreeMap<String, f64> =
+        repo::compute_project_cost_by_currency(conn, project_id)?;
+
     let settings = repo::load_app_settings(conn, false, false).unwrap_or_default();
-    let cost_currency = settings.batch_analysis_slot.as_ref().and_then(|slot| {
-        let provider = repo::get_provider(conn, &slot.provider_id).ok().flatten();
-        resolve_model_pricing(provider.as_ref(), Some(&slot.model_id)).map(|p| p.currency)
-    });
+    let cost_currency = if cost_by_currency.len() == 1 {
+        cost_by_currency.keys().next().cloned()
+    } else if cost_by_currency.is_empty() {
+        settings.batch_analysis_slot.as_ref().and_then(|slot| {
+            let provider = repo::get_provider(conn, &slot.provider_id).ok().flatten();
+            resolve_model_pricing(provider.as_ref(), Some(&slot.model_id)).map(|p| p.currency)
+        })
+    } else {
+        None
+    };
+
+    let project_succeeded_total = succeeded_count + cached_count;
 
     Ok(BatchProgressSnapshot {
         project_id: project_id.to_string(),
@@ -1908,6 +2328,10 @@ pub fn query_project_batch_snapshot(
         metrics_skipped: false,
         analysis_total: 0,
         analysis_done: 0,
+        run_queue_total: 0,
+        run_queue_done: 0,
+        project_total_papers,
+        project_succeeded_total,
         succeeded_count,
         cached_count,
         failed_count,
@@ -1917,6 +2341,7 @@ pub fn query_project_batch_snapshot(
         total_completion_tokens: completion_tokens,
         estimated_cost_usd: cost_usd,
         cost_currency,
+        cost_by_currency,
         top_failure_reasons,
         logs: vec![],
     })
@@ -1927,16 +2352,15 @@ pub fn get_paper_analysis_detail(
     project_id: &str,
     paper_id: &str,
 ) -> AppResult<Option<AnalysisDetailDto>> {
-    let active_id: Option<String> = conn
+    let pp_info: Option<(Option<String>, bool)> = conn
         .query_row(
-            "SELECT active_analysis_id FROM project_papers WHERE project_id = ?1 AND paper_id = ?2 AND deleted_at IS NULL",
+            "SELECT active_analysis_id, reused_from_cache FROM project_papers WHERE project_id = ?1 AND paper_id = ?2 AND deleted_at IS NULL",
             params![project_id, paper_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
 
-    let Some(aid) = active_id else {
+    let Some((Some(aid), reused_flag)) = pp_info else {
         return Ok(None);
     };
 
@@ -1947,25 +2371,46 @@ pub fn get_paper_analysis_detail(
             provider_id, model_id, status, attempts,
             raw_response, structured_json, edited_json,
             title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
-            prompt_tokens, completion_tokens, estimated_cost_usd,
+            prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency,
             error_code, error_message, updated_at
         FROM analysis_results
         WHERE id = ?1 AND deleted_at IS NULL
         "#,
         params![aid],
         |r| {
+            let row_project_id: Option<String> = r.get(2)?;
             let structured_str: Option<String> = r.get(10)?;
-            let edited_str: Option<String> = r.get(11)?;
+            let raw_edited_str: Option<String> = r.get(11)?;
             let ai_title_zh: Option<String> = r.get(12)?;
             let ai_abstract_zh: Option<String> = r.get(13)?;
-            let edited_title_zh: Option<String> = r.get(14)?;
-            let edited_abstract_zh: Option<String> = r.get(15)?;
+            let raw_edited_title_zh: Option<String> = r.get(14)?;
+            let raw_edited_abstract_zh: Option<String> = r.get(15)?;
+
+            // H2: Cross-project reused rows NEVER expose source project's private `edited_*`!
+            let is_foreign = reused_flag || row_project_id.as_deref() != Some(project_id);
+            let edited_str = if is_foreign { None } else { raw_edited_str };
+            let edited_title_zh = if is_foreign { None } else { raw_edited_title_zh };
+            let edited_abstract_zh = if is_foreign { None } else { raw_edited_abstract_zh };
+
+            let edited_json: Option<serde_json::Value> =
+                edited_str.as_deref().and_then(|s| serde_json::from_str(s).ok());
+            let has_edited_json = edited_str.as_deref().is_some_and(|s| {
+                let t = s.trim();
+                !t.is_empty() && t != "null" && t != "{}"
+            });
+            let has_manual_edits = !is_foreign
+                && (has_edited_json
+                    || edited_title_zh.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || edited_abstract_zh
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()));
+
             let title_zh = edited_title_zh.clone().or_else(|| ai_title_zh.clone());
             let abstract_zh = edited_abstract_zh.clone().or_else(|| ai_abstract_zh.clone());
             Ok(AnalysisDetailDto {
                 id: r.get(0)?,
                 paper_id: r.get(1)?,
-                project_id: r.get(2)?,
+                project_id: row_project_id,
                 template_id: r.get(3)?,
                 template_version: r.get(4)?,
                 provider_id: r.get(5)?,
@@ -1974,19 +2419,21 @@ pub fn get_paper_analysis_detail(
                 attempts: r.get(8)?,
                 raw_response: r.get(9)?,
                 structured_json: structured_str.and_then(|s| serde_json::from_str(&s).ok()),
-                edited_json: edited_str.and_then(|s| serde_json::from_str(&s).ok()),
+                edited_json,
                 title_zh,
                 abstract_zh,
                 ai_title_zh,
                 ai_abstract_zh,
                 edited_title_zh,
                 edited_abstract_zh,
+                has_manual_edits,
                 prompt_tokens: r.get(16)?,
                 completion_tokens: r.get(17)?,
                 estimated_cost_usd: r.get(18)?,
-                error_code: r.get(19)?,
-                error_message: r.get(20)?,
-                updated_at: r.get(21)?,
+                cost_currency: r.get(19)?,
+                error_code: r.get(20)?,
+                error_message: r.get(21)?,
+                updated_at: r.get(22)?,
             })
         },
     )
@@ -2700,5 +3147,439 @@ mod tests {
         );
         let sj_no = d_no.structured_json.unwrap();
         assert!(sj_no.get("title_zh").is_none() && sj_no.get("abstract_zh").is_none());
+    }
+
+    #[tokio::test]
+    async fn h1_manual_only_paper_still_runs_ai_batch_and_merges_user_manual_edits() {
+        let db = Database::open_in_memory().unwrap();
+        let pid = create_project_with_papers(
+            &db,
+            "H1 Merge Test",
+            vec![sample_paper("701", "Manual First Paper", Some("Original abstract"))],
+        )
+        .await;
+
+        let pid_p = pid.clone();
+        let paper_id = db
+            .run(move |c| {
+                let rows = projects::list_project_papers(c, &pid_p, Default::default())?;
+                let paper_id = rows[0].paper_id.clone();
+                crate::review::save_paper_analysis_edits(
+                    c,
+                    &pid_p,
+                    &paper_id,
+                    Some(json!({ "core_conclusion": "用户手填结论" })),
+                    Some("用户手填标题译文".into()),
+                    None,
+                )?;
+                Ok(paper_id)
+            })
+            .await
+            .unwrap();
+
+        // prepare_batch_analysis MUST treat manual_only as pending_to_run = 1, already_succeeded = 0
+        let pid_prep = pid.clone();
+        let prep = db
+            .run(move |c| prepare_batch_analysis(c, &pid_prep, true, false, &Default::default()))
+            .await
+            .unwrap();
+        assert_eq!(prep.already_succeeded, 0);
+        assert_eq!(prep.pending_to_run, 1);
+
+        // Run batch analysis -> LLM must be called AND user's manual edits preserved alongside AI output!
+        let llm = ScriptedLlmClient::new(Box::new(|_, _| {
+            Ok(ChatCompletionSuccess {
+                content: r#"{"title_zh":"AI标题译文","abstract_zh":"AI摘要译文","background_problem":"AI提取背景","core_conclusion":"AI结论"}"#.into(),
+                prompt_tokens: 100,
+                completion_tokens: 80,
+                thinking_protected: false,
+            })
+        }));
+
+        let runtime = BatchRuntimeRegistry::new();
+        let snap = execute_batch_pipeline(
+            db.clone(),
+            runtime,
+            llm.clone(),
+            Arc::new(DummyEasyScholar),
+            EasyScholarRateLimiter::with_interval_ms(0),
+            Arc::new(NoopBatchEventSink),
+            base_config(&pid, "Qwen/Qwen2.5-7B-Instruct", 1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(llm.call_count(), 1);
+        assert_eq!(snap.succeeded_count, 1);
+        assert_eq!(snap.run_queue_total, 1);
+        assert_eq!(snap.run_queue_done, 1);
+        assert_eq!(snap.project_total_papers, 1);
+        assert_eq!(snap.project_succeeded_total, 1);
+
+        let pid_d = pid.clone();
+        let detail = db
+            .run(move |c| get_paper_analysis_detail(c, &pid_d, &paper_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.status, "succeeded");
+        assert!(detail.has_manual_edits);
+        assert_eq!(detail.ai_title_zh.as_deref(), Some("AI标题译文"));
+        assert_eq!(detail.ai_abstract_zh.as_deref(), Some("AI摘要译文"));
+        assert_eq!(detail.edited_title_zh.as_deref(), Some("用户手填标题译文"));
+        assert_eq!(detail.title_zh.as_deref(), Some("用户手填标题译文"));
+        assert_eq!(detail.abstract_zh.as_deref(), Some("AI摘要译文"));
+        assert_eq!(
+            detail.structured_json.as_ref().unwrap()["background_problem"],
+            json!("AI提取背景")
+        );
+        assert_eq!(
+            detail.edited_json.as_ref().unwrap()["core_conclusion"],
+            json!("用户手填结论")
+        );
+    }
+
+    #[tokio::test]
+    async fn h6_force_rerun_failure_preserves_prior_succeeded_result_and_manual_edits() {
+        let db = Database::open_in_memory().unwrap();
+        let pid = create_project_with_papers(
+            &db,
+            "H6 Preserve Test",
+            vec![sample_paper("801", "Protected Paper", Some("Abstract 801"))],
+        )
+        .await;
+
+        // First run succeeds without translation
+        let llm_ok = ScriptedLlmClient::new(Box::new(|_, _| {
+            Ok(ChatCompletionSuccess {
+                content: r#"{"core_conclusion":"Initial AI Value"}"#.into(),
+                prompt_tokens: 80,
+                completion_tokens: 40,
+                thinking_protected: false,
+            })
+        }));
+        let mut cfg1 = base_config(&pid, "Qwen/Qwen2.5-7B-Instruct", 1);
+        cfg1.include_translation = false;
+        let runtime = BatchRuntimeRegistry::new();
+        execute_batch_pipeline(
+            db.clone(),
+            runtime.clone(),
+            llm_ok,
+            Arc::new(DummyEasyScholar),
+            EasyScholarRateLimiter::with_interval_ms(0),
+            Arc::new(NoopBatchEventSink),
+            cfg1,
+        )
+        .await
+        .unwrap();
+
+        // Add a manual edit + manual title translation on this succeeded row
+        let pid_edit = pid.clone();
+        let paper_id = db
+            .run(move |c| {
+                let p = projects::list_project_papers(c, &pid_edit, Default::default())?[0]
+                    .paper_id
+                    .clone();
+                crate::review::save_paper_analysis_edits(
+                    c,
+                    &pid_edit,
+                    &p,
+                    Some(json!({ "core_conclusion": "珍贵人工修订" })),
+                    Some("人工手填标题译文".into()),
+                    None,
+                )?;
+                Ok(p)
+            })
+            .await
+            .unwrap();
+
+        // H6: missing_translation_count must see edited_title_zh and count 0 missing!
+        let pid_prep = pid.clone();
+        let prep = db
+            .run(move |c| {
+                prepare_batch_analysis(
+                    c,
+                    &pid_prep,
+                    true,
+                    false,
+                    &BatchAnalysisOptions {
+                        include_translation: Some(true),
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(prep.missing_translation_count, 0);
+
+        let pid_before = pid.clone();
+        let paper_before = paper_id.clone();
+        let before = db
+            .run(move |c| get_paper_analysis_detail(c, &pid_before, &paper_before))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Now force single-paper rerun that FAILS with timeout / auth error -> MUST preserve old succeeded row!
+        let llm_fail = ScriptedLlmClient::new(Box::new(|_, _| {
+            Err(LlmCallError::Timeout {
+                message: "simulated 90s timeout".into(),
+            })
+        }));
+        let mut cfg_fail = base_config(&pid, "Qwen/Qwen2.5-7B-Instruct", 1);
+        cfg_fail.mode = BatchTargetMode::ForceSinglePaper(paper_id.clone());
+        let fail_snap = execute_batch_pipeline(
+            db.clone(),
+            runtime,
+            llm_fail,
+            Arc::new(DummyEasyScholar),
+            EasyScholarRateLimiter::with_interval_ms(0),
+            Arc::new(NoopBatchEventSink),
+            cfg_fail,
+        )
+        .await
+        .unwrap();
+
+        // Failure summary records the preserved rerun timeout while succeeded_count stays 1!
+        assert_eq!(fail_snap.succeeded_count, 1);
+        assert!(
+            fail_snap
+                .top_failure_reasons
+                .iter()
+                .any(|f| f.reason.contains("重跑超时")),
+            "expected rerun failure in top_failure_reasons, got {:?}",
+            fail_snap.top_failure_reasons
+        );
+
+        // Active analysis ID, AI extraction, and manual edits are 100% preserved!
+        let pid_after = pid.clone();
+        let paper_after = paper_id.clone();
+        let after = db
+            .run(move |c| get_paper_analysis_detail(c, &pid_after, &paper_after))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.status, "succeeded");
+        assert_eq!(
+            after.edited_json.as_ref().unwrap()["core_conclusion"],
+            json!("珍贵人工修订")
+        );
+        assert_eq!(after.title_zh.as_deref(), Some("人工手填标题译文"));
+    }
+
+    #[tokio::test]
+    async fn m2_stage1_emits_per_journal_progress_and_cancel_intercepts_stage2() {
+        let db = Database::open_in_memory().unwrap();
+        let pid = create_project_with_papers(
+            &db,
+            "M2 Stage 1 Cancel Test",
+            vec![
+                sample_paper("901", "Journal A Paper", Some("Abstract A")),
+                PaperCandidate {
+                    journal_full: Some("The Lancet (London, England)".into()),
+                    journal_abbr: Some("Lancet".into()),
+                    ..sample_paper("902", "Journal B Paper", Some("Abstract B"))
+                },
+            ],
+        )
+        .await;
+
+        struct RecordingSink {
+            metrics_events: Mutex<Vec<(usize, usize)>>,
+        }
+        impl BatchEventSink for RecordingSink {
+            fn emit_progress(&self, snapshot: &BatchProgressSnapshot) {
+                if snapshot.active_stage == "metrics" && snapshot.metrics_total > 0 {
+                    self.metrics_events
+                        .lock()
+                        .unwrap()
+                        .push((snapshot.metrics_done, snapshot.metrics_total));
+                }
+            }
+            fn emit_log(&self, _project_id: &str, _entry: &BatchLogEntry) {}
+            fn emit_state(&self, _snapshot: &BatchProgressSnapshot) {}
+        }
+
+        // EasyScholar client that cancels the batch run on the first journal call!
+        struct CancellingEasyScholar {
+            runtime: BatchRuntimeRegistry,
+            project_id: String,
+        }
+        #[async_trait]
+        impl EasyScholarClient for CancellingEasyScholar {
+            async fn fetch_publication_rank(&self, _j: &str, _k: &str) -> AppResult<Value> {
+                self.runtime.pause_project(&self.project_id, "user_paused");
+                Ok(json!({ "code": 200, "data": { "officialRank": { "all": { "sciif": "25.0" } } } }))
+            }
+        }
+
+        let llm_must_not_run = ScriptedLlmClient::new(Box::new(|_, _| {
+            panic!("Stage 2 LLM MUST NOT execute when paused during Stage 1!");
+        }));
+
+        let runtime = BatchRuntimeRegistry::new();
+        let sink = Arc::new(RecordingSink {
+            metrics_events: Mutex::new(Vec::new()),
+        });
+        let mut cfg = base_config(&pid, "Qwen/Qwen2.5-7B-Instruct", 1);
+        cfg.include_easyscholar = true;
+        cfg.easyscholar_key = Some("es-key-test".into());
+
+        let snap = execute_batch_pipeline(
+            db.clone(),
+            runtime.clone(),
+            llm_must_not_run.clone(),
+            Arc::new(CancellingEasyScholar {
+                runtime,
+                project_id: pid.clone(),
+            }),
+            EasyScholarRateLimiter::with_interval_ms(0),
+            sink.clone(),
+            cfg,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(snap.status, "paused");
+        assert_eq!(snap.pause_reason.as_deref(), Some("user_paused"));
+        assert_eq!(llm_must_not_run.call_count(), 0);
+        assert!(
+            !sink.metrics_events.lock().unwrap().is_empty(),
+            "Stage 1 must emit per-journal progress updates"
+        );
+    }
+
+    #[tokio::test]
+    async fn m11_separates_cny_and_usd_costs_and_m13_blocks_disabled_provider_in_prepare() {
+        let db = Database::open_in_memory().unwrap();
+        let pid = create_project_with_papers(
+            &db,
+            "M11 M13 Test",
+            vec![
+                sample_paper("1001", "CNY Paper", Some("Abstract 1")),
+                sample_paper("1002", "USD Paper", Some("Abstract 2")),
+            ],
+        )
+        .await;
+
+        let runtime = BatchRuntimeRegistry::new();
+        let llm = ScriptedLlmClient::new(Box::new(|_, _| {
+            Ok(ChatCompletionSuccess {
+                content: r#"{"core_conclusion":"OK"}"#.into(),
+                prompt_tokens: 1_000_000,
+                completion_tokens: 0,
+                thinking_protected: false,
+            })
+        }));
+
+        // Run paper 1 with CNY pricing (2.0 CNY / 1M)
+        let pid_list = pid.clone();
+        let papers = db
+            .run(move |c| projects::list_project_papers(c, &pid_list, Default::default()))
+            .await
+            .unwrap();
+        let p1_id = papers.iter().find(|p| p.pmid.as_deref() == Some("1001")).unwrap().paper_id.clone();
+        let p2_id = papers.iter().find(|p| p.pmid.as_deref() == Some("1002")).unwrap().paper_id.clone();
+
+        let mut cfg_cny = base_config(&pid, "deepseek-chat", 1);
+        cfg_cny.mode = BatchTargetMode::ForceSinglePaper(p1_id);
+        cfg_cny.model_pricing = Some(ModelPricing::cny(2.0, 0.0));
+        execute_batch_pipeline(
+            db.clone(),
+            runtime.clone(),
+            llm.clone(),
+            Arc::new(DummyEasyScholar),
+            EasyScholarRateLimiter::with_interval_ms(0),
+            Arc::new(NoopBatchEventSink),
+            cfg_cny,
+        )
+        .await
+        .unwrap();
+
+        // Run paper 2 with USD pricing (5.0 USD / 1M)
+        let mut cfg_usd = base_config(&pid, "gpt-4o", 1);
+        cfg_usd.mode = BatchTargetMode::ForceSinglePaper(p2_id);
+        cfg_usd.model_pricing = Some(ModelPricing {
+            input_per_million: 5.0,
+            output_per_million: 0.0,
+            currency: "USD".into(),
+            is_free: false,
+        });
+        let snap = execute_batch_pipeline(
+            db.clone(),
+            runtime,
+            llm,
+            Arc::new(DummyEasyScholar),
+            EasyScholarRateLimiter::with_interval_ms(0),
+            Arc::new(NoopBatchEventSink),
+            cfg_usd,
+        )
+        .await
+        .unwrap();
+
+        assert!((snap.cost_by_currency.get("CNY").copied().unwrap_or(0.0) - 2.0).abs() < 1e-6);
+        assert!((snap.cost_by_currency.get("USD").copied().unwrap_or(0.0) - 5.0).abs() < 1e-6);
+
+        let pid_detail = pid.clone();
+        let detail = db
+            .run(move |c| projects::get_project_detail(c, &pid_detail))
+            .await
+            .unwrap();
+        assert!((detail.cost_by_currency.get("CNY").copied().unwrap_or(0.0) - 2.0).abs() < 1e-6);
+        assert!((detail.cost_by_currency.get("USD").copied().unwrap_or(0.0) - 5.0).abs() < 1e-6);
+
+        // M13: Disabled provider bound to batch slot -> prepare_batch_analysis reports can_start = false!
+        let pid_m13 = pid.clone();
+        let prep_disabled = db
+            .run(move |conn| {
+                let prov = repo::upsert_provider(
+                    conn,
+                    repo::UpsertProviderParams {
+                        id: None,
+                        preset: "openai".into(),
+                        name: "已停用测试商".into(),
+                        base_url: "https://api.openai.com/v1".into(),
+                        supports_models_api: true,
+                        enabled_models: vec!["gpt-4o-mini".into()],
+                        manual_models: vec![],
+                        model_pricing: HashMap::new(),
+                        is_enabled: false,
+                        sort_order: None,
+                    },
+                )?;
+                repo::save_app_settings_patch(
+                    conn,
+                    repo::SettingsPatch {
+                        query_generation_slot: None,
+                        batch_analysis_slot: Some(Some(crate::models::ModelSlot {
+                            provider_id: prov.id.clone(),
+                            model_id: "gpt-4o-mini".into(),
+                        })),
+                        pubmed_email: None,
+                        pubmed_tool: None,
+                        default_concurrency: None,
+                        default_timeout_secs: None,
+                        default_download_limit: None,
+                        disable_thinking_for_reasoning_models: None,
+                        include_translation_in_analysis: None,
+                        enable_screening_mode: None,
+                        theme: None,
+                        language: None,
+                        onboarding_completed: None,
+                        auto_check_updates: None,
+                        update_feed_url: None,
+                    },
+                )?;
+                assert!(repo::ensure_provider_enabled(&prov, "测试").is_err());
+                prepare_batch_analysis(conn, &pid_m13, true, false, &Default::default())
+            })
+            .await
+            .unwrap();
+        assert!(!prep_disabled.can_start);
+        assert!(prep_disabled
+            .checks
+            .iter()
+            .any(|c| c.key == "model_slot" && !c.ok && c.detail.contains("已停用")));
     }
 }

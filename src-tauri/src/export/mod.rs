@@ -308,7 +308,7 @@ pub fn export_project_papers(
 
     let project = projects::get_project_summary(conn, &request.project_id)?;
     let template = match &project.template_id {
-        Some(tid) => templates::get_template(conn, tid).ok(),
+        Some(tid) => templates::get_template_including_deleted(conn, tid).ok(),
         None => None,
     };
 
@@ -323,10 +323,16 @@ pub fn export_project_papers(
                 .iter()
                 .map(String::as_str)
                 .collect();
+            // L5: Respect current table sort order when exporting selected rows.
+            let sort_only_filter = ProjectPaperFilter {
+                sort_by: request.filter.as_ref().and_then(|f| f.sort_by.clone()),
+                sort_dir: request.filter.as_ref().and_then(|f| f.sort_dir.clone()),
+                ..ProjectPaperFilter::default()
+            };
             let all = query_hydrated_project_papers(
                 conn,
                 &request.project_id,
-                &ProjectPaperFilter::default(),
+                &sort_only_filter,
             )?;
             all.into_iter()
                 .filter(|r| selected_set.contains(r.paper_id.as_str()))
@@ -523,9 +529,28 @@ fn write_xlsx(
     Ok(continuation_count)
 }
 
+fn is_pure_negative_number(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix('-') else {
+        return false;
+    };
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_pct = trimmed.strip_suffix('%').unwrap_or(trimmed);
+    let cleaned = without_pct.replace(',', "");
+    cleaned.parse::<f64>().is_ok()
+}
+
 fn escape_csv_cell(raw: &str) -> String {
-    // P2-1: Neutralize spreadsheet formula injection on untrusted metadata/AI cells
-    let neutralized = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // L3: Neutralize spreadsheet formula injection without mangling pure negative numbers
+    // (e.g. "-0.45", "-12%") or Markdown bullet lists starting with "- ".
+    let needs_neutralize = raw.starts_with(['=', '+', '@', '\t', '\r'])
+        || (raw.starts_with('-')
+            && !raw.starts_with("- ")
+            && raw != "-"
+            && !is_pure_negative_number(raw));
+    let neutralized = if needs_neutralize {
         format!("'{raw}")
     } else {
         raw.to_string()
@@ -1180,5 +1205,127 @@ mod tests {
         assert!(csv_text.contains("1区"));
         assert!(csv_text.contains("58.7"));
         assert!(csv_text.contains("西电Top"));
+    }
+
+    #[test]
+    fn l3_csv_escape_preserves_negative_numbers_and_markdown_bullets_while_neutralizing_formulas() {
+        assert_eq!(escape_csv_cell("-0.45"), "-0.45");
+        assert_eq!(escape_csv_cell("-12.5%"), "-12.5%");
+        assert_eq!(escape_csv_cell("- Item one"), "- Item one");
+        assert_eq!(escape_csv_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(escape_csv_cell("+1+1"), "'+1+1");
+        assert_eq!(escape_csv_cell("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(escape_csv_cell("-SUM(A1:A2)"), "'-SUM(A1:A2)");
+    }
+
+    #[test]
+    fn l5_selected_export_respects_sort_order_and_m6_exports_deleted_template_labels() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrations::run_migrations(&mut conn).unwrap();
+        seeds::seed_builtin_templates(&mut conn).unwrap();
+
+        let tpl = crate::templates::save_template(
+            &mut conn,
+            crate::models::SaveTemplateInput {
+                id: None,
+                slug: Some("export-deleted-tpl".into()),
+                name: "导出软删模板".into(),
+                description: "".into(),
+                output_language: "zh-CN".into(),
+                fields: vec![crate::models::TemplateField {
+                    key: "endpoint".into(),
+                    label: "主要终点指标".into(),
+                    description: "".into(),
+                    data_type: "text".into(),
+                    required: true,
+                }],
+                custom_instructions: None,
+            },
+        )
+        .unwrap();
+
+        let proj = projects::create_project(
+            &mut conn,
+            CreateProjectInput {
+                name: "Sorted Selected Export".into(),
+                source_mode: Some("local_import".into()),
+                template_id: Some(tpl.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        ingest_papers_batch(
+            &mut conn,
+            &proj.id,
+            vec![
+                PaperCandidate {
+                    pmid: Some("111".into()),
+                    doi: None,
+                    title: "Zeta 2020 Paper".into(),
+                    authors: vec![],
+                    journal_full: None,
+                    journal_abbr: None,
+                    publication_year: Some(2020),
+                    keywords: vec![],
+                    abstract_text: None,
+                    extra_fields: Default::default(),
+                    raw_record: None,
+                    source_type: "wos".into(),
+                    source_file: None,
+                },
+                PaperCandidate {
+                    pmid: Some("222".into()),
+                    doi: None,
+                    title: "Alpha 2025 Paper".into(),
+                    authors: vec![],
+                    journal_full: None,
+                    journal_abbr: None,
+                    publication_year: Some(2025),
+                    keywords: vec![],
+                    abstract_text: None,
+                    extra_fields: Default::default(),
+                    raw_record: None,
+                    source_type: "wos".into(),
+                    source_file: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Soft-delete template before export (M6)
+        crate::templates::delete_template(&mut conn, &tpl.id).unwrap();
+
+        let papers = projects::list_project_papers(&conn, &proj.id, Default::default()).unwrap();
+        let selected_ids: Vec<String> = papers.iter().map(|p| p.paper_id.clone()).collect();
+
+        let dir = tempdir().unwrap();
+        let csv_path = dir.path().join("selected_sorted.csv");
+        export_project_papers(
+            &conn,
+            &ExportProjectPapersRequest {
+                project_id: proj.id.clone(),
+                format: "csv".into(),
+                scope: "selected".into(),
+                filter: Some(ProjectPaperFilter {
+                    sort_by: Some("year".into()),
+                    sort_dir: Some("asc".into()),
+                    ..Default::default()
+                }),
+                selected_paper_ids: selected_ids,
+                columns: vec!["title".into(), "publication_year".into(), "ai:endpoint".into()],
+                output_path: csv_path.to_string_lossy().to_string(),
+            },
+        )
+        .unwrap();
+
+        let bytes = std::fs::read(&csv_path).unwrap();
+        let text = std::str::from_utf8(&bytes[3..]).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("主要终点指标"));
+        assert!(lines[1].contains("Zeta 2020 Paper"));
+        assert!(lines[2].contains("Alpha 2025 Paper"));
     }
 }

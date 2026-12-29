@@ -35,6 +35,19 @@ describe("templateValidation helpers", () => {
       { ...fields[0]!, key: "bad key!" },
     ]);
     expect(badKey.valid).toBe(false);
+
+    // H8: Reserved translation keys must be rejected case-insensitively
+    const reservedTitle = validateTemplateDraft("保留键1", [
+      { ...fields[0]!, key: "title_zh" },
+    ]);
+    expect(reservedTitle.valid).toBe(false);
+    expect(reservedTitle.errors.some((e) => e.includes("保留键"))).toBe(true);
+
+    const reservedAbstract = validateTemplateDraft("保留键2", [
+      { ...fields[0]!, key: "Abstract_Zh" },
+    ]);
+    expect(reservedAbstract.valid).toBe(false);
+    expect(reservedAbstract.errors.some((e) => e.includes("保留键"))).toBe(true);
   });
 
   it("reorders template fields cleanly within bounds", () => {

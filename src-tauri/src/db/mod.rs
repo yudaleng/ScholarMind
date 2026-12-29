@@ -215,13 +215,45 @@ mod tests {
         )
         .unwrap();
 
-        // Run v1 -> v2 upgrade
+        // Also seed a legacy H1 manual row (`provider_id='manual', status='succeeded'`) and a legacy H4 download-paused project
+        let manual_aid = new_id();
+        conn.execute(
+            "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, provider_id, model_id, status, attempts, edited_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 'manual', 'manual', 'succeeded', 0, '{\"core_conclusion\":\"manual\"}', ?5, ?5)",
+            rusqlite::params![manual_aid, paper_id, proj_id, tpl_id, now],
+        )
+        .unwrap();
+        let pp_id = new_id();
+        conn.execute(
+            "INSERT INTO project_papers (id, project_id, paper_id, active_analysis_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            rusqlite::params![pp_id, proj_id, paper_id, aid, now],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projects SET status = 'paused', pause_reason = 'user_cancelled_download' WHERE id = ?1",
+            rusqlite::params![proj_id],
+        )
+        .unwrap();
+
+        // Run v1 -> v3 upgrade
         let ver1 = migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(ver1, 2);
+        assert_eq!(ver1, LATEST_SCHEMA_VERSION);
 
         // Re-run must be 100% idempotent
         let ver2 = migrations::run_migrations(&mut conn).unwrap();
-        assert_eq!(ver2, 2);
+        assert_eq!(ver2, LATEST_SCHEMA_VERSION);
+
+        // Foreign keys must be re-enabled and 100% intact after table rebuild
+        let fk: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1);
+        let fk_violations: usize = conn
+            .prepare("PRAGMA foreign_key_check;")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0);
 
         // Verify old data preserved + new columns default cleanly
         let [structured, t_zh, a_zh, et_zh, ea_zh]: [Option<String>; 5] = conn
@@ -237,6 +269,27 @@ mod tests {
         );
         assert!(t_zh.is_none() && a_zh.is_none() && et_zh.is_none() && ea_zh.is_none());
 
+        // Legacy manual row healed to 'manual_only'
+        let manual_status: String = conn
+            .query_row(
+                "SELECT status FROM analysis_results WHERE id = ?1",
+                rusqlite::params![manual_aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manual_status, "manual_only");
+
+        // Legacy download-cancelled project healed to 'idle' with NULL pause_reason
+        let (proj_status, proj_reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, pause_reason FROM projects WHERE id = ?1",
+                rusqlite::params![proj_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(proj_status, "idle");
+        assert!(proj_reason.is_none());
+
         let inc_trans: i64 = conn
             .query_row(
                 "SELECT include_translation FROM projects WHERE id = ?1",
@@ -248,5 +301,6 @@ mod tests {
 
         let settings = repo::load_app_settings(&conn, false, false).unwrap();
         assert!(settings.include_translation_in_analysis);
+        assert!(!settings.enable_screening_mode);
     }
 }

@@ -287,7 +287,8 @@ export function SecurityDiagnosticsTab() {
               </Button>
             </div>
 
-            {secretBackend?.vaultLocked ? (
+            {secretBackend?.vaultLocked &&
+            secretBackend?.vaultMode === "master_passphrase" ? (
               <div className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3">
                 <Lock className="h-4 w-4 text-[var(--status-warning)]" />
                 <Input
@@ -306,6 +307,12 @@ export function SecurityDiagnosticsTab() {
                   <Unlock className="h-3.5 w-3.5" />
                   解锁
                 </Button>
+              </div>
+            ) : secretBackend?.vaultLocked ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--status-danger)]/40 bg-[var(--bg-subtle)] p-3 text-xs text-[var(--status-danger)]">
+                <span>
+                  本机自动加密保险箱文件已损坏或设备指纹变更，无法自动解密；请点击右上角「重置保险箱」后重新保存密钥。
+                </span>
               </div>
             ) : secretBackend?.vaultMode === "master_passphrase" ? (
               <Button

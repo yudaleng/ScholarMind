@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -19,6 +19,7 @@ const KEY_TIMEOUT_SECS: &str = "default_timeout_secs";
 const KEY_DOWNLOAD_LIMIT: &str = "default_download_limit";
 const KEY_DISABLE_THINKING: &str = "disable_thinking_for_reasoning_models";
 const KEY_INCLUDE_TRANSLATION: &str = "include_translation_in_analysis";
+const KEY_ENABLE_SCREENING_MODE: &str = "enable_screening_mode";
 const KEY_THEME: &str = "theme";
 const KEY_LANGUAGE: &str = "language";
 const KEY_ONBOARDING_COMPLETED: &str = "onboarding_completed";
@@ -108,6 +109,9 @@ pub fn load_app_settings(
     if let Some(v) = get_setting::<bool>(conn, KEY_INCLUDE_TRANSLATION)? {
         settings.include_translation_in_analysis = v;
     }
+    if let Some(v) = get_setting::<bool>(conn, KEY_ENABLE_SCREENING_MODE)? {
+        settings.enable_screening_mode = v;
+    }
     if let Some(v) = get_setting::<String>(conn, KEY_THEME)? {
         settings.theme = v;
     }
@@ -144,6 +148,7 @@ pub struct SettingsPatch {
     pub default_download_limit: Option<u32>,
     pub disable_thinking_for_reasoning_models: Option<bool>,
     pub include_translation_in_analysis: Option<bool>,
+    pub enable_screening_mode: Option<bool>,
     pub theme: Option<String>,
     pub language: Option<String>,
     pub onboarding_completed: Option<bool>,
@@ -185,6 +190,9 @@ pub fn save_app_settings_patch(conn: &mut Connection, patch: SettingsPatch) -> A
     }
     if let Some(include_translation) = patch.include_translation_in_analysis {
         set_setting(&tx, KEY_INCLUDE_TRANSLATION, &include_translation)?;
+    }
+    if let Some(enable_screening) = patch.enable_screening_mode {
+        set_setting(&tx, KEY_ENABLE_SCREENING_MODE, &enable_screening)?;
     }
     if let Some(theme) = patch.theme {
         let normalized = match theme.as_str() {
@@ -458,6 +466,7 @@ pub fn list_templates(conn: &Connection) -> AppResult<Vec<TemplateDto>> {
             name: row.get(2)?,
             version: row.get(3)?,
             is_builtin: row.get::<_, i64>(4)? != 0,
+            is_deleted: false,
             description: row.get(5)?,
             output_language: row.get(6)?,
             fields,
@@ -502,4 +511,123 @@ pub fn get_database_counts(conn: &Connection) -> AppResult<DatabaseCounts> {
         templates,
         providers,
     })
+}
+
+/// M13: Uniform guard ensuring a configured provider is currently enabled before any LLM call.
+pub fn ensure_provider_enabled(provider: &ProviderRecord, context: &str) -> AppResult<()> {
+    if !provider.is_enabled {
+        return Err(AppError::Validation(format!(
+            "接入商「{}」已停用，无法{context}；请先在「设置 → AI 接入商」中启用或切换其他接入商",
+            provider.name
+        )));
+    }
+    Ok(())
+}
+
+/// H1 + L1: Authoritative cross-project AI cache lookup shared across `dedup`, `projects`, and `batch`.
+/// Strictly excludes manual-only rows (`status != 'succeeded'` or `provider_id = 'manual'` / `model_id = 'manual'`)
+/// and prefers rows that already carry AI translations (`has_trans DESC, updated_at DESC`).
+pub fn find_reusable_ai_analysis(
+    conn: &Connection,
+    paper_id: &str,
+    template_id: &str,
+    template_version: i64,
+) -> AppResult<Option<(String, bool)>> {
+    conn.query_row(
+        r#"
+        SELECT
+            id,
+            CASE
+                WHEN (title_zh IS NOT NULL AND TRIM(title_zh) != '')
+                  OR (abstract_zh IS NOT NULL AND TRIM(abstract_zh) != '')
+                THEN 1 ELSE 0
+            END AS has_trans
+        FROM analysis_results
+        WHERE paper_id = ?1
+          AND template_id = ?2
+          AND template_version = ?3
+          AND status = 'succeeded'
+          AND COALESCE(provider_id, '') != 'manual'
+          AND COALESCE(model_id, '') != 'manual'
+          AND deleted_at IS NULL
+        ORDER BY has_trans DESC, updated_at DESC
+        LIMIT 1
+        "#,
+        params![paper_id, template_id, template_version],
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// M11: Computes per-currency cumulative AI analysis cost for a project, avoiding blind
+/// CNY + USD summation when multiple providers/currencies are used in the same project.
+pub fn compute_project_cost_by_currency(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<BTreeMap<String, f64>> {
+    let mut provider_cache: HashMap<String, Option<ProviderRecord>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT provider_id, model_id, estimated_cost_usd, cost_currency
+        FROM analysis_results
+        WHERE project_id = ?1
+          AND status = 'succeeded'
+          AND COALESCE(provider_id, '') != 'manual'
+          AND deleted_at IS NULL
+          AND estimated_cost_usd > 0
+        "#,
+    )?;
+
+    let rows = stmt.query_map(params![project_id], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, f64>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+
+    let mut totals: BTreeMap<String, f64> = BTreeMap::new();
+    for row in rows {
+        let (provider_id, model_id, cost, stored_currency) = row?;
+        if cost <= 0.0 || !cost.is_finite() {
+            continue;
+        }
+        let currency = if let Some(c) = stored_currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            c.to_ascii_uppercase()
+        } else if let Some(pid) = provider_id.as_deref().filter(|s| !s.is_empty()) {
+            if !provider_cache.contains_key(pid) {
+                let loaded = get_provider(conn, pid)?;
+                provider_cache.insert(pid.to_string(), loaded);
+            }
+            if let Some(Some(prov)) = provider_cache.get(pid) {
+                if let Some(pricing) = prov
+                    .model_pricing
+                    .get(&model_id)
+                    .or_else(|| prov.model_pricing.get(&model_id.to_ascii_lowercase()))
+                {
+                    pricing.currency.to_ascii_uppercase()
+                } else if matches!(
+                    prov.preset.as_str(),
+                    "siliconflow" | "deepseek" | "zhipu" | "dashscope" | "moonshot" | "volcengine"
+                ) {
+                    "CNY".to_string()
+                } else {
+                    "USD".to_string()
+                }
+            } else {
+                "USD".to_string()
+            }
+        } else {
+            "USD".to_string()
+        };
+        *totals.entry(currency).or_insert(0.0) += cost;
+    }
+
+    Ok(totals)
 }

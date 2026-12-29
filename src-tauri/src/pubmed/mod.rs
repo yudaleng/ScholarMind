@@ -54,6 +54,66 @@ impl NcbiRateLimiter {
     }
 }
 
+fn strip_outer_wrapping_quotes(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        if trimmed.len() < 2 {
+            return trimmed;
+        }
+        let Some(first) = trimmed.chars().next() else {
+            return trimmed;
+        };
+        let Some(last) = trimmed.chars().next_back() else {
+            return trimmed;
+        };
+        if first != last || !matches!(first, '"' | '\'' | '`') {
+            return trimmed;
+        }
+        let inner = &trimmed[first.len_utf8()..trimmed.len() - last.len_utf8()];
+        let inner_trimmed = inner.trim();
+        if inner_trimmed.is_empty() {
+            return trimmed;
+        }
+
+        let should_strip = match first {
+            '`' => inner_trimmed.chars().filter(|&c| c == '`').count() % 2 == 0,
+            '\'' => {
+                let count = inner_trimmed.chars().filter(|&c| c == '\'').count();
+                count == 0
+                    || (count % 2 == 0
+                        && inner_trimmed.starts_with('(')
+                        && inner_trimmed.ends_with(')'))
+            }
+            '"' => {
+                let count = inner_trimmed.chars().filter(|&c| c == '"').count();
+                if count == 0 {
+                    // Only strip outer double quotes around a full query expression (e.g. `"CRISPR[Title/Abstract]"`
+                    // or `"a AND b"`), never a standalone quoted phrase like `"gut microbiota"`.
+                    inner_trimmed.contains('[')
+                        || inner_trimmed.contains('(')
+                        || inner_trimmed.contains(" AND ")
+                        || inner_trimmed.contains(" OR ")
+                        || inner_trimmed.contains(" NOT ")
+                } else {
+                    // If inner contains `"`, only strip when it is a balanced parenthesized expression
+                    // wrapped by outer quotes, e.g. `"("gut microbiota"[TiAb] AND "PD-1"[TiAb])"`.
+                    // Never strip legitimate queries starting/ending with quoted phrases like `"a" AND "b"`.
+                    count % 2 == 0
+                        && inner_trimmed.starts_with('(')
+                        && inner_trimmed.ends_with(')')
+                }
+            }
+            _ => false,
+        };
+
+        if should_strip {
+            text = inner_trimmed;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
 pub fn strip_generated_query(raw: &str) -> String {
     let cleaned = strip_think_tags(raw);
     let mut text = cleaned.trim();
@@ -70,16 +130,30 @@ pub fn strip_generated_query(raw: &str) -> String {
             text = rest.trim();
         }
     }
-    // Keep only the first non-empty line if extra commentary appeared after blank line
+    // Keep only the first non-empty paragraph if extra commentary appeared after blank line
     if let Some((first_para, _)) = text.split_once("\n\n") {
         text = first_para.trim();
     }
-    text.trim_matches(['"', '\'', '`'])
+    let joined = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    strip_outer_wrapping_quotes(&joined).to_string()
+}
+
+/// L2: Detects whether an NCBI `efetch` error indicates an expired or invalid `WebEnv`/`query_key`
+/// session that should be recovered automatically by re-running `esearch`.
+pub fn is_webenv_expiry_error(err: &AppError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("webenv")
+        || lower.contains("query_key")
+        || lower.contains("query key")
+        || lower.contains("history")
+        || lower.contains("expired")
+        || lower.contains("unable to obtain query")
+        || lower.contains("http 400")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -781,6 +855,32 @@ mod tests {
             strip_generated_query("Query: \"CRISPR[Title/Abstract]\""),
             "CRISPR[Title/Abstract]"
         );
+
+        // H3: NEVER strip legitimate opening/closing quotes in standard PubMed boolean queries!
+        let standard = "\"gut microbiota\"[Title/Abstract] AND \"PD-1\"[Title/Abstract]";
+        assert_eq!(strip_generated_query(standard), standard);
+
+        let quoted_both_ends = "\"gut microbiota\" AND \"PD-1\"";
+        assert_eq!(strip_generated_query(quoted_both_ends), quoted_both_ends);
+
+        // Symmetric outer quotes wrapping a balanced parenthesized query SHOULD be stripped
+        let outer_wrapped = "\"(\"gut microbiota\"[Title/Abstract] AND \"PD-1\"[Title/Abstract])\"";
+        assert_eq!(
+            strip_generated_query(outer_wrapped),
+            "(\"gut microbiota\"[Title/Abstract] AND \"PD-1\"[Title/Abstract])"
+        );
+
+        // Backticks wrapping a query should be stripped without harming internal quotes
+        let backtick_wrapped = "`\"gut microbiota\"[Title/Abstract] AND \"PD-1\"[Title/Abstract]`";
+        assert_eq!(strip_generated_query(backtick_wrapped), standard);
+
+        // L2: WebEnv expiry error detection
+        assert!(is_webenv_expiry_error(&AppError::Upstream(
+            "PubMed efetch 返回错误：Unable to obtain query #1 from history (WebEnv expired)".into()
+        )));
+        assert!(!is_webenv_expiry_error(&AppError::Network(
+            "Connection timed out".into()
+        )));
     }
 
     #[test]

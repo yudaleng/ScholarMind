@@ -143,7 +143,9 @@ impl EncryptedVault {
 
     pub fn unlock(&mut self, passphrase: &str) -> AppResult<()> {
         if self.mode != VaultProtectionMode::MasterPassphrase {
-            return Ok(());
+            return Err(AppError::Validation(
+                "当前为本机自动加密模式，无需主口令解锁；如保险箱已损坏请直接重置保险箱".into(),
+            ));
         }
         if passphrase.is_empty() {
             return Err(AppError::Validation("主口令不能为空".into()));
@@ -577,6 +579,12 @@ mod tests {
         assert!(reopened.is_locked());
         assert!(reopened.load_error().is_some());
         assert!(reopened.get("easyscholar:secret_key").is_err());
+
+        // H7: machine_derived mode must REJECT passphrase unlock instead of returning Ok(())!
+        let unlock_err = reopened.unlock("any-passphrase").unwrap_err();
+        assert!(matches!(unlock_err, AppError::Validation(_)));
+        assert!(unlock_err.to_string().contains("本机自动加密模式"));
+        assert!(reopened.is_locked());
 
         // Resetting recovers cleanly
         reopened.reset().unwrap();

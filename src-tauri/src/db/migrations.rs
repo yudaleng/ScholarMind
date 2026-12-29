@@ -6,6 +6,7 @@ struct Migration {
     version: i64,
     name: &'static str,
     sql: &'static str,
+    disable_foreign_keys: bool,
 }
 
 const MIGRATIONS: &[Migration] = &[
@@ -13,15 +14,23 @@ const MIGRATIONS: &[Migration] = &[
         version: 1,
         name: "001_initial_schema",
         sql: include_str!("migrations/001_initial_schema.sql"),
+        disable_foreign_keys: false,
     },
     Migration {
         version: 2,
         name: "002_translation_fields",
         sql: include_str!("migrations/002_translation_fields.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 3,
+        name: "003_v1_0_1_fixes",
+        sql: include_str!("migrations/003_v1_0_1_fixes.sql"),
+        disable_foreign_keys: true,
     },
 ];
 
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
 
 pub fn current_version(conn: &Connection) -> AppResult<i64> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
@@ -37,10 +46,20 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {
                 migration.version,
                 migration.name
             );
-            let tx = conn.transaction()?;
-            tx.execute_batch(migration.sql)?;
-            tx.pragma_update(None, "user_version", migration.version)?;
-            tx.commit()?;
+            if migration.disable_foreign_keys {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            }
+            let res = (|| -> AppResult<()> {
+                let tx = conn.transaction()?;
+                tx.execute_batch(migration.sql)?;
+                tx.pragma_update(None, "user_version", migration.version)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if migration.disable_foreign_keys {
+                let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+            }
+            res?;
             version = migration.version;
         }
     }

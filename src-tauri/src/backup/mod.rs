@@ -41,6 +41,7 @@ const PUBLIC_SETTING_KEYS: &[&str] = &[
     "default_download_limit",
     "disable_thinking_for_reasoning_models",
     "include_translation_in_analysis",
+    "enable_screening_mode",
     "theme",
     "language",
     "onboarding_completed",
@@ -166,6 +167,8 @@ struct AnalysisRow {
     prompt_tokens: i64,
     completion_tokens: i64,
     estimated_cost_usd: f64,
+    #[serde(default)]
+    cost_currency: Option<String>,
     error_code: Option<String>,
     error_message: Option<String>,
     next_retry_at: Option<i64>,
@@ -310,11 +313,11 @@ fn export_archive(
 
     let mut journal_norms: HashSet<String> = HashSet::new();
     for p in &papers_rows {
-        if let Some(jf) = p.journal_full.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            journal_norms.insert(crate::easyscholar::normalize_journal_name(jf));
-        }
-        if let Some(ja) = p.journal_abbr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            journal_norms.insert(crate::easyscholar::normalize_journal_name(ja));
+        for cand in crate::easyscholar::build_journal_lookup_candidates(
+            p.journal_full.as_deref(),
+            p.journal_abbr.as_deref(),
+        ) {
+            journal_norms.insert(crate::easyscholar::normalize_journal_name(&cand));
         }
     }
     let metrics_rows = query_journal_metrics(conn, single_project_id.map(|_| &journal_norms))?;
@@ -785,10 +788,15 @@ pub fn import_backup_archive(
             .template_id
             .as_ref()
             .and_then(|id| tpl_id_map.get(id).cloned().or_else(|| Some(id.clone())));
-        let safe_status = if proj.status == "running" || proj.status == "downloading" {
-            "paused".to_string()
+        let safe_status = match proj.status.as_str() {
+            "downloading" => "idle".to_string(),
+            "running" => "paused".to_string(),
+            _ => proj.status,
+        };
+        let safe_pause_reason = if safe_status == "idle" {
+            None
         } else {
-            proj.status
+            proj.pause_reason
         };
         tx.execute(
             r#"
@@ -804,10 +812,19 @@ pub fn import_backup_archive(
             ON CONFLICT(id) DO UPDATE SET
                 name = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.name ELSE projects.name END,
                 description = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.description ELSE projects.description END,
+                source_mode = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.source_mode ELSE projects.source_mode END,
+                query_question = CASE WHEN excluded.updated_at >= projects.updated_at THEN COALESCE(excluded.query_question, projects.query_question) ELSE projects.query_question END,
+                ai_generated_query = CASE WHEN excluded.updated_at >= projects.updated_at THEN COALESCE(excluded.ai_generated_query, projects.ai_generated_query) ELSE projects.ai_generated_query END,
+                executed_query = CASE WHEN excluded.updated_at >= projects.updated_at THEN COALESCE(excluded.executed_query, projects.executed_query) ELSE projects.executed_query END,
+                pubmed_hit_count = CASE WHEN excluded.updated_at >= projects.updated_at THEN COALESCE(excluded.pubmed_hit_count, projects.pubmed_hit_count) ELSE projects.pubmed_hit_count END,
+                download_limit = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.download_limit ELSE projects.download_limit END,
                 selected_metrics_json = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.selected_metrics_json ELSE projects.selected_metrics_json END,
                 include_translation = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.include_translation ELSE projects.include_translation END,
                 template_id = COALESCE(excluded.template_id, projects.template_id),
                 template_version = COALESCE(excluded.template_version, projects.template_version),
+                total_prompt_tokens = MAX(projects.total_prompt_tokens, excluded.total_prompt_tokens),
+                total_completion_tokens = MAX(projects.total_completion_tokens, excluded.total_completion_tokens),
+                estimated_cost_usd = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.estimated_cost_usd ELSE projects.estimated_cost_usd END,
                 updated_at = MAX(projects.updated_at, excluded.updated_at),
                 deleted_at = NULL
             "#,
@@ -826,7 +843,7 @@ pub fn import_backup_archive(
                 proj.selected_metrics_json,
                 proj.include_translation,
                 safe_status,
-                proj.pause_reason,
+                safe_pause_reason,
                 proj.total_prompt_tokens,
                 proj.total_completion_tokens,
                 proj.estimated_cost_usd,
@@ -852,9 +869,14 @@ pub fn import_backup_archive(
         let mapped_proj_id = a
             .project_id
             .filter(|pid| valid_project_ids.contains(pid));
-        // P1-5: Sanitize any in-flight 'running' status to 'unknown_billed' on import
+        // P1-5: Sanitize any in-flight 'running' status to 'unknown_billed' on import;
+        // H1: Also migrate legacy manual-only rows exported as 'succeeded' -> 'manual_only'.
         let safe_status = if a.status == "running" {
             "unknown_billed".to_string()
+        } else if a.status == "succeeded"
+            && (a.provider_id.as_deref() == Some("manual") || a.model_id == "manual")
+        {
+            "manual_only".to_string()
         } else {
             a.status
         };
@@ -866,11 +888,11 @@ pub fn import_backup_archive(
                 provider_id, model_id, status, attempts,
                 raw_response, structured_json, edited_json,
                 title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
-                prompt_tokens, completion_tokens, estimated_cost_usd,
+                prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency,
                 error_code, error_message, next_retry_at,
                 created_at, updated_at, deleted_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, NULL)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, NULL)
             ON CONFLICT(id) DO UPDATE SET
                 status = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.status ELSE analysis_results.status END,
                 structured_json = COALESCE(excluded.structured_json, analysis_results.structured_json),
@@ -879,6 +901,7 @@ pub fn import_backup_archive(
                 abstract_zh = COALESCE(excluded.abstract_zh, analysis_results.abstract_zh),
                 edited_title_zh = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.edited_title_zh ELSE analysis_results.edited_title_zh END,
                 edited_abstract_zh = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.edited_abstract_zh ELSE analysis_results.edited_abstract_zh END,
+                cost_currency = COALESCE(excluded.cost_currency, analysis_results.cost_currency),
                 updated_at = MAX(analysis_results.updated_at, excluded.updated_at),
                 deleted_at = NULL
             "#,
@@ -902,6 +925,7 @@ pub fn import_backup_archive(
                 a.prompt_tokens,
                 a.completion_tokens,
                 a.estimated_cost_usd,
+                a.cost_currency,
                 a.error_code,
                 a.error_message,
                 a.next_retry_at,
@@ -913,7 +937,7 @@ pub fn import_backup_archive(
         imported_analysis_results += 1;
     }
 
-    // 6. Project-paper links (preserving screening_status, screening_note, active_analysis_id)
+    // 6. Project-paper links (M12: check `(project_id, paper_id)` first and avoid PK collision on remapped papers)
     let mut imported_project_papers = 0usize;
     for pp in project_papers_rows {
         let Some(mapped_paper_id) = paper_id_map.get(&pp.paper_id).cloned() else {
@@ -926,36 +950,73 @@ pub fn import_backup_archive(
             .active_analysis_id
             .filter(|aid| valid_analysis_ids.contains(aid));
 
-        tx.execute(
-            r#"
-            INSERT INTO project_papers (
-                id, project_id, paper_id, source_type, source_file,
-                screening_status, screening_note, active_analysis_id, reused_from_cache,
-                created_at, updated_at, deleted_at
+        let existing_pair: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, updated_at FROM project_papers WHERE project_id = ?1 AND paper_id = ?2",
+                params![pp.project_id, mapped_paper_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)
-            ON CONFLICT(project_id, paper_id) DO UPDATE SET
-                screening_status = CASE WHEN excluded.updated_at >= project_papers.updated_at THEN excluded.screening_status ELSE project_papers.screening_status END,
-                screening_note = CASE WHEN excluded.updated_at >= project_papers.updated_at THEN excluded.screening_note ELSE project_papers.screening_note END,
-                active_analysis_id = COALESCE(excluded.active_analysis_id, project_papers.active_analysis_id),
-                reused_from_cache = CASE WHEN excluded.updated_at >= project_papers.updated_at THEN excluded.reused_from_cache ELSE project_papers.reused_from_cache END,
-                updated_at = MAX(project_papers.updated_at, excluded.updated_at),
-                deleted_at = NULL
-            "#,
-            params![
-                pp.id,
-                pp.project_id,
-                mapped_paper_id,
-                pp.source_type,
-                pp.source_file,
-                pp.screening_status,
-                pp.screening_note,
-                mapped_aid,
-                pp.reused_from_cache,
-                pp.created_at,
-                pp.updated_at,
-            ],
-        )?;
+            .optional()?;
+
+        if let Some((existing_pp_id, _)) = existing_pair {
+            tx.execute(
+                r#"
+                UPDATE project_papers
+                SET screening_status = CASE WHEN ?2 >= updated_at THEN ?3 ELSE screening_status END,
+                    screening_note = CASE WHEN ?2 >= updated_at THEN ?4 ELSE screening_note END,
+                    active_analysis_id = COALESCE(?5, active_analysis_id),
+                    reused_from_cache = CASE WHEN ?2 >= updated_at THEN ?6 ELSE reused_from_cache END,
+                    updated_at = MAX(updated_at, ?2),
+                    deleted_at = NULL
+                WHERE id = ?1
+                "#,
+                params![
+                    existing_pp_id,
+                    pp.updated_at,
+                    pp.screening_status,
+                    pp.screening_note,
+                    mapped_aid,
+                    pp.reused_from_cache,
+                ],
+            )?;
+        } else {
+            let pk_taken: bool = tx
+                .query_row(
+                    "SELECT 1 FROM project_papers WHERE id = ?1",
+                    params![pp.id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let safe_pp_id = if pk_taken {
+                crate::db::new_id()
+            } else {
+                pp.id
+            };
+            tx.execute(
+                r#"
+                INSERT INTO project_papers (
+                    id, project_id, paper_id, source_type, source_file,
+                    screening_status, screening_note, active_analysis_id, reused_from_cache,
+                    created_at, updated_at, deleted_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)
+                "#,
+                params![
+                    safe_pp_id,
+                    pp.project_id,
+                    mapped_paper_id,
+                    pp.source_type,
+                    pp.source_file,
+                    pp.screening_status,
+                    pp.screening_note,
+                    mapped_aid,
+                    pp.reused_from_cache,
+                    pp.created_at,
+                    pp.updated_at,
+                ],
+            )?;
+        }
         imported_project_papers += 1;
     }
 
@@ -1160,7 +1221,7 @@ fn query_analyses(
                provider_id, model_id, status, attempts,
                raw_response, structured_json, edited_json,
                title_zh, abstract_zh, edited_title_zh, edited_abstract_zh,
-               prompt_tokens, completion_tokens, estimated_cost_usd,
+               prompt_tokens, completion_tokens, estimated_cost_usd, cost_currency,
                error_code, error_message, next_retry_at, created_at, updated_at
         FROM analysis_results
         WHERE deleted_at IS NULL
@@ -1188,11 +1249,12 @@ fn query_analyses(
             prompt_tokens: r.get(16)?,
             completion_tokens: r.get(17)?,
             estimated_cost_usd: r.get(18)?,
-            error_code: r.get(19)?,
-            error_message: r.get(20)?,
-            next_retry_at: r.get(21)?,
-            created_at: r.get(22)?,
-            updated_at: r.get(23)?,
+            cost_currency: r.get(19)?,
+            error_code: r.get(20)?,
+            error_message: r.get(21)?,
+            next_retry_at: r.get(22)?,
+            created_at: r.get(23)?,
+            updated_at: r.get(24)?,
         })
     })?;
 
@@ -1213,15 +1275,26 @@ fn query_templates(
     conn: &Connection,
     only_ids: Option<&HashSet<String>>,
 ) -> AppResult<Vec<TemplateRow>> {
-    let mut stmt = conn.prepare(
+    // M6: Include referenced soft-deleted frozen templates so restored projects never lose template bindings.
+    let sql = if only_ids.is_some() {
+        r#"
+        SELECT id, slug, name, version, is_builtin, description,
+               output_language, fields_json, custom_instructions, created_at, updated_at
+        FROM templates
+        ORDER BY created_at ASC
+        "#
+    } else {
         r#"
         SELECT id, slug, name, version, is_builtin, description,
                output_language, fields_json, custom_instructions, created_at, updated_at
         FROM templates
         WHERE deleted_at IS NULL
+           OR id IN (SELECT DISTINCT template_id FROM projects WHERE deleted_at IS NULL AND template_id IS NOT NULL)
+           OR id IN (SELECT DISTINCT template_id FROM analysis_results WHERE deleted_at IS NULL)
         ORDER BY created_at ASC
-        "#,
-    )?;
+        "#
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
         Ok(TemplateRow {
             id: r.get(0)?,
@@ -1751,5 +1824,164 @@ mod tests {
         assert_eq!(v1_rows.len(), 1);
         assert!(v1_rows[0].title_zh.is_none());
         assert!(v1_rows[0].abstract_zh.is_none());
+    }
+
+    #[test]
+    fn m12_reimport_syncs_project_metadata_avoids_pp_pk_collision_and_preserves_screening_setting() {
+        let dir = tempdir().unwrap();
+        let mut src = fresh_conn();
+
+        // Set enable_screening_mode = true so we verify it roundtrips in full backup
+        repo::save_app_settings_patch(
+            &mut src,
+            repo::SettingsPatch {
+                query_generation_slot: None,
+                batch_analysis_slot: None,
+                pubmed_email: None,
+                pubmed_tool: None,
+                default_concurrency: None,
+                default_timeout_secs: None,
+                default_download_limit: None,
+                disable_thinking_for_reasoning_models: None,
+                include_translation_in_analysis: None,
+                enable_screening_mode: Some(true),
+                theme: None,
+                language: None,
+                onboarding_completed: None,
+                auto_check_updates: None,
+                update_feed_url: None,
+            },
+        )
+        .unwrap();
+
+        let proj = projects::create_project(
+            &mut src,
+            CreateProjectInput {
+                name: "Meta Sync Project".into(),
+                source_mode: Some("pubmed_online".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        ingest_papers_batch(
+            &mut src,
+            &proj.id,
+            vec![PaperCandidate {
+                pmid: Some("55501".into()),
+                doi: Some("10.1000/m12-p1".into()),
+                title: "M12 Paper One".into(),
+                authors: vec!["Alice".into()],
+                journal_full: Some("Nature".into()),
+                journal_abbr: None,
+                publication_year: Some(2025),
+                keywords: vec![],
+                abstract_text: Some("Abstract".into()),
+                extra_fields: Default::default(),
+                raw_record: None,
+                source_type: "pubmed_online".into(),
+                source_file: None,
+            }],
+        )
+        .unwrap();
+
+        // Export initial snapshot (v1 of project) and import into dst
+        let zip1 = dir.path().join("m12_v1.scholarmind.zip");
+        export_full_backup(&src, &zip1).unwrap();
+        let mut dst = fresh_conn();
+        import_backup_archive(&mut dst, &zip1).unwrap();
+        assert!(repo::load_app_settings(&dst, false, false)
+            .unwrap()
+            .enable_screening_mode);
+
+        // Now update metadata on src (executed_query, pubmed_hit_count, tokens, cost) with newer updated_at
+        let newer_ts = now_ms() + 10_000;
+        src.execute(
+            r#"
+            UPDATE projects
+            SET executed_query = '"gut microbiota"[TiAb]',
+                pubmed_hit_count = 321,
+                total_prompt_tokens = 9900,
+                total_completion_tokens = 3300,
+                estimated_cost_usd = 1.25,
+                updated_at = ?2
+            WHERE id = ?1
+            "#,
+            params![proj.id, newer_ts],
+        )
+        .unwrap();
+
+        // Also add a second paper on src whose project_papers.id we force to collide with an unrelated row on dst!
+        ingest_papers_batch(
+            &mut src,
+            &proj.id,
+            vec![PaperCandidate {
+                pmid: Some("55502".into()),
+                doi: Some("10.1000/m12-p2".into()),
+                title: "M12 Paper Two".into(),
+                authors: vec!["Bob".into()],
+                journal_full: None,
+                journal_abbr: None,
+                publication_year: Some(2025),
+                keywords: vec![],
+                abstract_text: None,
+                extra_fields: Default::default(),
+                raw_record: None,
+                source_type: "pubmed_online".into(),
+                source_file: None,
+            }],
+        )
+        .unwrap();
+        let p2_pp_id: String = src
+            .query_row(
+                "SELECT pp.id FROM project_papers pp INNER JOIN papers pa ON pa.id = pp.paper_id WHERE pa.canonical_pmid = '55502'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // On dst, occupy `p2_pp_id` with a different project/paper pair to trigger PK collision!
+        let other_proj = projects::create_project(
+            &mut dst,
+            CreateProjectInput {
+                name: "Other DST Project".into(),
+                source_mode: Some("local_import".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p1_id: String = dst
+            .query_row("SELECT id FROM papers WHERE canonical_pmid = '55501'", [], |r| r.get(0))
+            .unwrap();
+        dst.execute(
+            "INSERT INTO project_papers (id, project_id, paper_id, source_type, screening_status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'local_import', 'unreviewed', 1, 1)",
+            params![p2_pp_id, other_proj.id, p1_id],
+        )
+        .unwrap();
+
+        // Export v2 from src and merge into dst -> MUST succeed with 0 PK collision and updated metadata!
+        let zip2 = dir.path().join("m12_v2.scholarmind.zip");
+        export_project_bundle(&src, &proj.id, &zip2).unwrap();
+        let merged = import_backup_archive(&mut dst, &zip2).unwrap();
+        assert_eq!(merged.imported_project_papers, 2);
+
+        let updated_proj = projects::get_project_summary(&dst, &proj.id).unwrap();
+        assert_eq!(
+            updated_proj.executed_query.as_deref(),
+            Some("\"gut microbiota\"[TiAb]")
+        );
+        assert_eq!(updated_proj.pubmed_hit_count, Some(321));
+        assert_eq!(updated_proj.paper_count, 2);
+        let (pt, ct, cost): (i64, i64, f64) = dst
+            .query_row(
+                "SELECT total_prompt_tokens, total_completion_tokens, estimated_cost_usd FROM projects WHERE id = ?1",
+                params![proj.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(pt, 9900);
+        assert_eq!(ct, 3300);
+        assert!((cost - 1.25).abs() < 1e-6);
     }
 }

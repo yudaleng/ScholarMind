@@ -92,6 +92,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultDownloadLimit: 20,
   disableThinkingForReasoningModels: true,
   includeTranslationInAnalysis: true,
+  enableScreeningMode: false,
   theme: "system",
   language: "zh-CN",
   onboardingCompleted: false,
@@ -104,7 +105,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
   loading: true,
   initialized: false,
   initError: null,
-  appVersion: "1.0.0",
+  appVersion: "1.0.1",
   settings: DEFAULT_SETTINGS,
   secretBackend: null,
   presets: [],
@@ -209,14 +210,16 @@ export const useAppStore = create<AppStoreState>((set) => ({
         settings:
           result.checkedAt &&
           (result.status === "up_to_date" ||
-            result.status === "update_available")
+            result.status === "update_available" ||
+            result.status === "no_release")
             ? { ...s.settings, lastUpdateCheckAt: result.checkedAt }
             : s.settings,
         runtimeInfo:
           s.runtimeInfo &&
           result.checkedAt &&
           (result.status === "up_to_date" ||
-            result.status === "update_available")
+            result.status === "update_available" ||
+            result.status === "no_release")
             ? { ...s.runtimeInfo, lastUpdateCheckAt: result.checkedAt }
             : s.runtimeInfo,
       }));

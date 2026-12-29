@@ -108,6 +108,7 @@ export interface AppSettings {
   defaultDownloadLimit: number;
   disableThinkingForReasoningModels: boolean;
   includeTranslationInAnalysis: boolean;
+  enableScreeningMode?: boolean;
   theme: ThemePreference;
   language: AppLanguage;
   onboardingCompleted: boolean;
@@ -128,6 +129,7 @@ export interface UpdateAppSettingsInput {
   defaultDownloadLimit?: number;
   disableThinkingForReasoningModels?: boolean;
   includeTranslationInAnalysis?: boolean;
+  enableScreeningMode?: boolean;
   theme?: ThemePreference;
   language?: AppLanguage;
   onboardingCompleted?: boolean;
@@ -149,6 +151,7 @@ export interface TemplateDto {
   name: string;
   version: number;
   isBuiltin: boolean;
+  isDeleted?: boolean;
   description: string;
   outputLanguage: string;
   fields: TemplateField[];
@@ -242,11 +245,13 @@ export interface ProjectSummaryDto {
   pauseReason: string | null;
   paperCount: number;
   analyzedCount: number;
+  translatedCount?: number;
   reusedCacheCount: number;
   includeCount: number;
   excludeCount: number;
   maybeCount: number;
   unreviewedCount: number;
+  costByCurrency?: Record<string, number>;
   createdAt: number;
   updatedAt: number;
 }
@@ -297,6 +302,7 @@ export interface ProjectDetailDto {
   project: ProjectSummaryDto;
   quality: DataQualityAudit;
   boundTemplate?: TemplateDto | null;
+  costByCurrency?: Record<string, number>;
 }
 
 export type PaperSortBy = "imported_desc" | "year_desc" | "year_asc" | "title_asc";
@@ -559,6 +565,10 @@ export interface BatchProgressSnapshot {
   metricsSkipped: boolean;
   analysisTotal: number;
   analysisDone: number;
+  runQueueTotal?: number;
+  runQueueDone?: number;
+  projectTotalPapers?: number;
+  projectSucceededTotal?: number;
   succeededCount: number;
   cachedCount: number;
   failedCount: number;
@@ -568,8 +578,18 @@ export interface BatchProgressSnapshot {
   totalCompletionTokens: number;
   estimatedCostUsd: number;
   costCurrency?: string | null;
+  costByCurrency?: Record<string, number>;
   topFailureReasons: FailureReasonCount[];
   logs: BatchLogEntry[];
+}
+
+export interface DashboardSummaryDto {
+  totalUniquePapers: number;
+  totalCachedJournals: number;
+  totalCacheReusedAnalyses: number;
+  activeBatches: BatchProgressSnapshot[];
+  activeDownloads: PubMedDownloadProgressEvent[];
+  recentProjects: ProjectSummaryDto[];
 }
 
 export interface AnalysisDetailDto {
@@ -591,9 +611,11 @@ export interface AnalysisDetailDto {
   aiAbstractZh?: string | null;
   editedTitleZh?: string | null;
   editedAbstractZh?: string | null;
+  hasManualEdits?: boolean;
   promptTokens: number;
   completionTokens: number;
   estimatedCostUsd: number;
+  costCurrency?: string | null;
   errorCode: string | null;
   errorMessage: string | null;
   updatedAt: number;
@@ -748,6 +770,8 @@ export interface AppRuntimeInfo {
   logDir: string;
   autoCheckUpdates: boolean;
   updateFeedUrl: string;
+  defaultUpdateFeedUrl?: string;
+  officialReleasesPageUrl?: string;
   lastUpdateCheckAt: number | null;
 }
 
@@ -755,6 +779,7 @@ export type UpdateCheckStatus =
   | "unconfigured"
   | "up_to_date"
   | "update_available"
+  | "no_release"
   | "throttled"
   | "error";
 

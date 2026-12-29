@@ -143,6 +143,75 @@ pub fn normalize_journal_name(name: &str) -> String {
         .join(" ")
 }
 
+/// Strips trailing parenthetical locality/edition qualifiers common in PubMed `<Title>`,
+/// e.g. `"Lancet (London, England)" -> "Lancet"`, `"BMJ (Clinical research ed.)" -> "BMJ"`.
+pub fn strip_trailing_parenthetical(raw: &str) -> Option<String> {
+    let mut current = raw.trim();
+    let mut stripped_any = false;
+    while current.ends_with(')') {
+        let Some(open_idx) = current.rfind('(') else {
+            break;
+        };
+        let prefix = current[..open_idx].trim().trim_end_matches([':', ',', ';']).trim();
+        if prefix.is_empty() {
+            break;
+        }
+        current = prefix;
+        stripped_any = true;
+    }
+    if stripped_any && !current.is_empty() {
+        Some(current.to_string())
+    } else {
+        None
+    }
+}
+
+/// M4: Generates ordered, deduplicated journal lookup candidates for EasyScholar:
+/// 1) `journal_full`
+/// 2) `journal_full` with trailing parenthetical region/edition suffix stripped
+/// 3) `journal_abbr` (and its stripped parenthetical form if applicable)
+pub fn build_journal_lookup_candidates(
+    journal_full: Option<&str>,
+    journal_abbr: Option<&str>,
+) -> Vec<String> {
+    let mut seen_norm = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_candidate = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = normalize_journal_name(trimmed);
+        if !norm.is_empty() && seen_norm.insert(norm) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(full) = journal_full.map(str::trim).filter(|s| !s.is_empty()) {
+        push_candidate(full);
+        if let Some(stripped) = strip_trailing_parenthetical(full) {
+            push_candidate(&stripped);
+        }
+    }
+    if let Some(abbr) = journal_abbr.map(str::trim).filter(|s| !s.is_empty()) {
+        push_candidate(abbr);
+        if let Some(stripped) = strip_trailing_parenthetical(abbr) {
+            push_candidate(&stripped);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct JournalMetricsProgressUpdate {
+    pub total_unique_journals: usize,
+    pub processed: usize,
+    pub cache_hits: usize,
+    pub fetched_from_api: usize,
+    pub failed_or_missing: usize,
+    pub current_journal: String,
+}
+
 #[derive(Clone, Default)]
 pub struct EasyScholarRateLimiter {
     last_request: Arc<Mutex<Option<Instant>>>,
@@ -518,8 +587,8 @@ pub fn save_cached_journal_metrics(
 }
 
 /// Returns paper_id -> JournalMetricsDto for all papers in a project that have cached metrics.
-/// Uses dual-key lookup: tries `normalize_journal_name(journal_full)` first, and if not found,
-/// falls back to `normalize_journal_name(journal_abbr)` to maximize cache hits across sources.
+/// M4: Uses multi-tier candidate chain (`journal_full` -> stripped parenthetical -> `journal_abbr`)
+/// to maximize cache hits across PubMed, WoS, Scopus, and RIS sources.
 pub fn get_project_journal_metrics_map(
     conn: &Connection,
     project_id: &str,
@@ -553,117 +622,101 @@ pub fn get_project_journal_metrics_map(
     let mut out = HashMap::new();
 
     for (paper_id, j_full, j_abbr) in papers {
-        let full_norm = j_full
-            .as_deref()
-            .map(normalize_journal_name)
-            .filter(|s| !s.is_empty());
-        let abbr_norm = j_abbr
-            .as_deref()
-            .map(normalize_journal_name)
-            .filter(|s| !s.is_empty());
-
-        let mut hit = None;
-        if let Some(ref nf) = full_norm {
-            hit = lookup(nf)?;
-        }
-        if hit.is_none() {
-            if let Some(ref na) = abbr_norm {
-                if full_norm.as_deref() != Some(na.as_str()) {
-                    hit = lookup(na)?;
-                }
+        let candidates = build_journal_lookup_candidates(j_full.as_deref(), j_abbr.as_deref());
+        for cand in candidates {
+            let norm = normalize_journal_name(&cand);
+            if let Some(dto) = lookup(&norm)? {
+                out.insert(paper_id, dto);
+                break;
             }
-        }
-        if let Some(dto) = hit {
-            out.insert(paper_id, dto);
         }
     }
 
     Ok(out)
 }
 
+#[derive(Debug, Clone)]
+pub struct UniqueJournalLookupGroup {
+    pub primary_norm: String,
+    pub primary_raw: String,
+    pub candidates: Vec<String>,
+}
+
+pub fn collect_project_unique_journal_groups(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<Vec<UniqueJournalLookupGroup>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT pa.journal_full, pa.journal_abbr
+        FROM project_papers pp
+        INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
+        WHERE pp.project_id = ?1 AND pp.deleted_at IS NULL
+        "#,
+    )?;
+
+    let rows: Vec<(Option<String>, Option<String>)> = stmt
+        .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut by_primary: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<UniqueJournalLookupGroup> = Vec::new();
+    for (j_full, j_abbr) in rows {
+        let candidates = build_journal_lookup_candidates(j_full.as_deref(), j_abbr.as_deref());
+        let Some(primary_raw) = candidates.first().cloned() else {
+            continue;
+        };
+        let primary_norm = normalize_journal_name(&primary_raw);
+        if let Some(&idx) = by_primary.get(&primary_norm) {
+            let group = &mut groups[idx];
+            let mut existing_norms: HashSet<String> = group
+                .candidates
+                .iter()
+                .map(|c| normalize_journal_name(c))
+                .collect();
+            for cand in candidates {
+                let n = normalize_journal_name(&cand);
+                if existing_norms.insert(n) {
+                    group.candidates.push(cand);
+                }
+            }
+        } else {
+            by_primary.insert(primary_norm.clone(), groups.len());
+            groups.push(UniqueJournalLookupGroup {
+                primary_norm,
+                primary_raw,
+                candidates,
+            });
+        }
+    }
+
+    Ok(groups)
+}
+
 pub fn collect_project_unique_journals(
     conn: &Connection,
     project_id: &str,
 ) -> AppResult<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        r#"
-        SELECT pa.journal_full, pa.journal_abbr
-        FROM project_papers pp
-        INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
-        WHERE pp.project_id = ?1 AND pp.deleted_at IS NULL
-        "#,
-    )?;
-
-    let rows: Vec<(Option<String>, Option<String>)> = stmt
-        .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    let mut seen = HashSet::new();
-    let mut unique = Vec::new();
-    for (j_full, j_abbr) in rows {
-        let chosen = j_full
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| j_abbr.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-        if let Some(raw) = chosen {
-            let norm = normalize_journal_name(raw);
-            if !norm.is_empty() && seen.insert(norm.clone()) {
-                unique.push((norm, raw.to_string()));
-            }
-        }
-    }
-
-    Ok(unique)
+    Ok(collect_project_unique_journal_groups(conn, project_id)?
+        .into_iter()
+        .map(|g| (g.primary_norm, g.primary_raw))
+        .collect())
 }
 
 pub fn count_uncached_project_journals(conn: &Connection, project_id: &str) -> AppResult<usize> {
-    let mut stmt = conn.prepare(
-        r#"
-        SELECT pa.journal_full, pa.journal_abbr
-        FROM project_papers pp
-        INNER JOIN papers pa ON pa.id = pp.paper_id AND pa.deleted_at IS NULL
-        WHERE pp.project_id = ?1 AND pp.deleted_at IS NULL
-        "#,
-    )?;
-    let rows: Vec<(Option<String>, Option<String>)> = stmt
-        .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    let mut seen_primary = HashSet::new();
+    let groups = collect_project_unique_journal_groups(conn, project_id)?;
     let mut uncached = 0usize;
-    for (j_full, j_abbr) in rows {
-        let full_norm = j_full
-            .as_deref()
-            .map(normalize_journal_name)
-            .filter(|s| !s.is_empty());
-        let abbr_norm = j_abbr
-            .as_deref()
-            .map(normalize_journal_name)
-            .filter(|s| !s.is_empty());
-        let Some(primary) = full_norm.as_deref().or(abbr_norm.as_deref()) else {
-            continue;
-        };
-        if !seen_primary.insert(primary.to_string()) {
-            continue;
-        }
-        let full_ok = match &full_norm {
-            Some(nf) => load_cached_journal_metrics(conn, nf)?.is_some_and(|c| !c.is_expired),
-            None => false,
-        };
-        let abbr_ok = if full_ok {
-            true
-        } else {
-            match &abbr_norm {
-                Some(na) if full_norm.as_deref() != Some(na.as_str()) => {
-                    load_cached_journal_metrics(conn, na)?.is_some_and(|c| !c.is_expired)
-                }
-                _ => false,
+    for group in groups {
+        let mut hit = false;
+        for cand in &group.candidates {
+            let norm = normalize_journal_name(cand);
+            if load_cached_journal_metrics(conn, &norm)?.is_some_and(|c| !c.is_expired) {
+                hit = true;
+                break;
             }
-        };
-        if !full_ok && !abbr_ok {
+        }
+        if !hit {
             uncached += 1;
         }
     }
@@ -682,24 +735,66 @@ pub async fn refresh_project_journal_metrics(
     force_refresh: bool,
     cancel: Option<&CancellationToken>,
 ) -> AppResult<JournalMetricsRefreshResult> {
+    refresh_project_journal_metrics_with_progress(
+        db,
+        client,
+        limiter,
+        project_id,
+        api_key,
+        force_refresh,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// M2 + M4: Multi-tier journal lookup with per-journal progress callback.
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_project_journal_metrics_with_progress(
+    db: &Database,
+    client: &dyn EasyScholarClient,
+    limiter: &EasyScholarRateLimiter,
+    project_id: &str,
+    api_key: Option<&str>,
+    force_refresh: bool,
+    cancel: Option<&CancellationToken>,
+    on_progress: Option<&(dyn Fn(JournalMetricsProgressUpdate) + Send + Sync)>,
+) -> AppResult<JournalMetricsRefreshResult> {
     let pid = project_id.to_string();
-    let unique_journals = db
-        .run(move |conn| collect_project_unique_journals(conn, &pid))
+    let unique_groups = db
+        .run(move |conn| collect_project_unique_journal_groups(conn, &pid))
         .await?;
 
-    let total_unique_journals = unique_journals.len();
+    let total_unique_journals = unique_groups.len();
     let key_opt = api_key.map(str::trim).filter(|k| !k.is_empty());
 
     if key_opt.is_none() {
         let mut cache_hits = 0usize;
-        for (norm, _) in &unique_journals {
-            let n = norm.clone();
-            if db
-                .run(move |conn| load_cached_journal_metrics(conn, &n))
-                .await?
-                .is_some()
-            {
+        for (idx, group) in unique_groups.iter().enumerate() {
+            let cands = group.candidates.clone();
+            let hit = db
+                .run(move |conn| {
+                    for cand in cands {
+                        let n = normalize_journal_name(&cand);
+                        if load_cached_journal_metrics(conn, &n)?.is_some() {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .await?;
+            if hit {
                 cache_hits += 1;
+            }
+            if let Some(cb) = on_progress {
+                cb(JournalMetricsProgressUpdate {
+                    total_unique_journals,
+                    processed: idx + 1,
+                    cache_hits,
+                    fetched_from_api: 0,
+                    failed_or_missing: (idx + 1).saturating_sub(cache_hits),
+                    current_journal: group.primary_raw.clone(),
+                });
             }
         }
         return Ok(JournalMetricsRefreshResult {
@@ -716,65 +811,128 @@ pub async fn refresh_project_journal_metrics(
     let mut cache_hits = 0usize;
     let mut fetched_from_api = 0usize;
     let mut failed_or_missing = 0usize;
+    let mut processed = 0usize;
 
-    for (norm, raw) in unique_journals {
+    for group in unique_groups {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
-        let norm_check = norm.clone();
-        let cached = db
-            .run(move |conn| load_cached_journal_metrics(conn, &norm_check))
+        let cands_for_cache = group.candidates.clone();
+        let cached: Option<JournalMetricsDto> = db
+            .run(move |conn| {
+                for cand in cands_for_cache {
+                    let n = normalize_journal_name(&cand);
+                    if let Some(found) = load_cached_journal_metrics(conn, &n)? {
+                        return Ok(Some(found));
+                    }
+                }
+                Ok(None)
+            })
             .await?;
 
         if let Some(existing) = &cached {
             if !force_refresh && !existing.is_expired {
                 cache_hits += 1;
+                processed += 1;
+                if let Some(cb) = on_progress {
+                    cb(JournalMetricsProgressUpdate {
+                        total_unique_journals,
+                        processed,
+                        cache_hits,
+                        fetched_from_api,
+                        failed_or_missing,
+                        current_journal: group.primary_raw.clone(),
+                    });
+                }
                 continue;
             }
         }
 
-        if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => break,
-                _ = limiter.wait_turn() => {}
+        // M4: Try each candidate in fallback order (`journal_full` -> stripped parenthetical -> `journal_abbr`)
+        let mut matched_record: Option<ParsedEasyScholarRecord> = None;
+        let mut cancelled_mid_group = false;
+
+        for candidate in &group.candidates {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                cancelled_mid_group = true;
+                break;
             }
-        } else {
-            limiter.wait_turn().await;
+            if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => {
+                        cancelled_mid_group = true;
+                        break;
+                    }
+                    _ = limiter.wait_turn() => {}
+                }
+            } else {
+                limiter.wait_turn().await;
+            }
+
+            let fetch_res = if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => {
+                        cancelled_mid_group = true;
+                        break;
+                    }
+                    res = client.fetch_publication_rank(candidate, secret_key) => res,
+                }
+            } else {
+                client.fetch_publication_rank(candidate, secret_key).await
+            };
+
+            match fetch_res {
+                Ok(root) => match parse_easyscholar_response(candidate, &root) {
+                    Ok(parsed) => {
+                        matched_record = Some(parsed);
+                        break;
+                    }
+                    Err(err) => {
+                        log::warn!("EasyScholar 候选名未命中/解析失败 ({}): {}", candidate, err);
+                    }
+                },
+                Err(err) => {
+                    log::warn!("EasyScholar 请求失败 ({}): {}", candidate, err);
+                }
+            }
         }
 
-        let fetch_res = if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => break,
-                res = client.fetch_publication_rank(&raw, secret_key) => res,
-            }
-        } else {
-            client.fetch_publication_rank(&raw, secret_key).await
-        };
+        if cancelled_mid_group {
+            break;
+        }
 
-        match fetch_res {
-            Ok(root) => match parse_easyscholar_response(&raw, &root) {
-                Ok(parsed) => {
-                    db.run(move |conn| save_cached_journal_metrics(conn, &parsed))
-                        .await?;
-                    fetched_from_api += 1;
+        if let Some(parsed) = matched_record {
+            let primary_norm = group.primary_norm.clone();
+            let primary_raw = group.primary_raw.clone();
+            db.run(move |conn| {
+                // Save under matched candidate key AND alias under primary key for O(1) cache hits
+                save_cached_journal_metrics(conn, &parsed)?;
+                if parsed.journal_norm != primary_norm {
+                    let mut alias = parsed.clone();
+                    alias.journal_norm = primary_norm;
+                    alias.journal_raw = primary_raw;
+                    save_cached_journal_metrics(conn, &alias)?;
                 }
-                Err(err) => {
-                    log::warn!("EasyScholar 解析失败 ({}): {}", raw, err);
-                    if cached.is_some() {
-                        cache_hits += 1;
-                    } else {
-                        failed_or_missing += 1;
-                    }
-                }
-            },
-            Err(err) => {
-                log::warn!("EasyScholar 请求失败 ({}): {}", raw, err);
-                if cached.is_some() {
-                    cache_hits += 1;
-                } else {
-                    failed_or_missing += 1;
-                }
-            }
+                Ok(())
+            })
+            .await?;
+            fetched_from_api += 1;
+        } else if cached.is_some() {
+            cache_hits += 1;
+        } else {
+            failed_or_missing += 1;
+        }
+
+        processed += 1;
+        if let Some(cb) = on_progress {
+            cb(JournalMetricsProgressUpdate {
+                total_unique_journals,
+                processed,
+                cache_hits,
+                fetched_from_api,
+                failed_or_missing,
+                current_journal: group.primary_raw.clone(),
+            });
         }
     }
 
@@ -1087,5 +1245,137 @@ mod tests {
         let sanitized = format_sanitized_reqwest_error("EasyScholar 请求失败", err, secret);
         assert!(!sanitized.contains(secret));
         assert!(!sanitized.contains("secretKey="));
+    }
+
+    #[tokio::test]
+    async fn m4_multitier_journal_fallback_strips_parenthetical_and_caches_alias_with_progress() {
+        assert_eq!(
+            build_journal_lookup_candidates(
+                Some("Lancet (London, England)"),
+                Some("Lancet")
+            ),
+            vec!["Lancet (London, England)".to_string(), "Lancet".to_string()]
+        );
+        assert_eq!(
+            build_journal_lookup_candidates(
+                Some("BMJ (Clinical research ed.)"),
+                Some("BMJ")
+            ),
+            vec!["BMJ (Clinical research ed.)".to_string(), "BMJ".to_string()]
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let proj = db
+            .run(|conn| {
+                crate::projects::create_project(
+                    conn,
+                    crate::models::CreateProjectInput {
+                        name: "M4 Fallback Project".into(),
+                        source_mode: Some("pubmed_online".into()),
+                        selected_metrics: vec!["sciif".into()],
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let pid = proj.id.clone();
+        db.run(move |conn| {
+            crate::dedup::ingest_papers_batch(
+                conn,
+                &pid,
+                vec![crate::models::PaperCandidate {
+                    pmid: Some("40001".into()),
+                    doi: None,
+                    title: "Lancet Clinical Study".into(),
+                    authors: vec![],
+                    journal_full: Some("Lancet (London, England)".into()),
+                    journal_abbr: Some("Lancet".into()),
+                    publication_year: Some(2025),
+                    keywords: vec![],
+                    abstract_text: None,
+                    extra_fields: Default::default(),
+                    raw_record: None,
+                    source_type: "pubmed_online".into(),
+                    source_file: None,
+                }],
+            )
+        })
+        .await
+        .unwrap();
+
+        struct FallbackMockClient {
+            queried: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl EasyScholarClient for FallbackMockClient {
+            async fn fetch_publication_rank(
+                &self,
+                journal_name: &str,
+                _secret_key: &str,
+            ) -> AppResult<Value> {
+                self.queried.lock().unwrap().push(journal_name.to_string());
+                if journal_name == "Lancet" {
+                    Ok(json!({
+                        "code": 200,
+                        "data": { "officialRank": { "all": { "sciif": "98.4", "sciUp": "1区" } } }
+                    }))
+                } else {
+                    Ok(json!({ "code": 200, "data": null }))
+                }
+            }
+        }
+
+        let client = FallbackMockClient {
+            queried: std::sync::Mutex::new(Vec::new()),
+        };
+        let progress_hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let progress_hits_c = Arc::clone(&progress_hits);
+        let cb = move |u: JournalMetricsProgressUpdate| {
+            progress_hits_c
+                .lock()
+                .unwrap()
+                .push((u.processed, u.total_unique_journals, u.current_journal));
+        };
+
+        let res = refresh_project_journal_metrics_with_progress(
+            &db,
+            &client,
+            &EasyScholarRateLimiter::with_interval_ms(0),
+            &proj.id,
+            Some("es-key"),
+            false,
+            None,
+            Some(&cb),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.fetched_from_api, 1);
+        assert_eq!(res.failed_or_missing, 0);
+        assert_eq!(
+            *client.queried.lock().unwrap(),
+            vec!["Lancet (London, England)".to_string(), "Lancet".to_string()]
+        );
+        assert_eq!(progress_hits.lock().unwrap().len(), 1);
+
+        // Both `"lancet"` and primary alias `"lancet (london, england)"` are cached!
+        let pid_map = proj.id.clone();
+        let (map, primary_alias, uncached) = db
+            .run(move |conn| {
+                let m = get_project_journal_metrics_map(conn, &pid_map)?;
+                let alias = load_cached_journal_metrics(conn, "lancet (london, england)")?;
+                let unc = count_uncached_project_journals(conn, &pid_map)?;
+                Ok((m, alias, unc))
+            })
+            .await
+            .unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.values().next().unwrap().metrics.get("sciif").map(String::as_str),
+            Some("98.4")
+        );
+        assert!(primary_alias.is_some());
+        assert_eq!(uncached, 0);
     }
 }

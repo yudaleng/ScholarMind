@@ -125,7 +125,21 @@ fn ris_map_to_candidate(
     let journal_full = first_of(&["JF", "T2"]);
     let journal_abbr = first_of(&["JO", "JA"]);
     let publication_year = first_of(&["PY", "Y1", "DA"]).and_then(|s| extract_year(&s));
-    let abstract_text = first_of(&["AB", "N2"]);
+    // M9: Join all `AB` paragraphs (or `N2` paragraphs if `AB` is absent) instead of truncating at first.
+    let join_paragraphs = |tag: &str| -> Option<String> {
+        let parts: Vec<&str> = fields
+            .get(tag)?
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
+    };
+    let abstract_text = join_paragraphs("AB").or_else(|| join_paragraphs("N2"));
 
     let mut keywords = Vec::new();
     if let Some(list) = fields.get("KW") {
@@ -278,5 +292,33 @@ ER  -
         let stats = crate::dedup::ingest_papers_batch(&mut conn, &proj.id, records).unwrap();
         assert_eq!(stats.inserted_new, 2);
         assert_eq!(stats.deduplicated_merged, 0);
+    }
+
+    #[test]
+    fn joins_multiple_ab_and_n2_abstract_paragraphs_in_ris() {
+        let multi_ab = "\
+TY  - JOUR
+TI  - Multi-Paragraph Abstract Study
+AB  - Background: Gut microbiota regulates immunity.
+AB  - Methods: Randomized trial of 120 patients.
+AB  - Results: Response rate increased significantly.
+ER  -
+
+TY  - JOUR
+TI  - Fallback Multi-N2 Study
+N2  - First N2 paragraph.
+N2  - Second N2 paragraph.
+ER  -
+";
+        let (records, _) = parse_ris_text(multi_ab);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0].abstract_text.as_deref(),
+            Some("Background: Gut microbiota regulates immunity.\nMethods: Randomized trial of 120 patients.\nResults: Response rate increased significantly.")
+        );
+        assert_eq!(
+            records[1].abstract_text.as_deref(),
+            Some("First N2 paragraph.\nSecond N2 paragraph.")
+        );
     }
 }

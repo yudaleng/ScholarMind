@@ -113,6 +113,7 @@ pub fn run() {
                 ncbi_limiter: NcbiRateLimiter::new(),
                 easyscholar_limiter: EasyScholarRateLimiter::new(),
                 download_tokens: Arc::new(Mutex::new(HashMap::new())),
+                active_downloads: Arc::new(Mutex::new(HashMap::new())),
                 batch_runtime,
                 app_data_dir,
                 log_dir,
@@ -153,6 +154,7 @@ pub fn run() {
             commands::reset_secret_vault,
             commands::open_log_dir,
             commands::export_diagnostics,
+            commands::get_dashboard_summary,
             // M2: Multi-project, PubMed online, Local multi-format importers
             commands::m2::list_projects,
             commands::m2::create_project,
@@ -167,6 +169,7 @@ pub fn run() {
             commands::m2::search_pubmed_count,
             commands::m2::download_pubmed_papers,
             commands::m2::cancel_pubmed_download,
+            commands::m2::list_active_downloads,
             commands::m2::inspect_import_files,
             commands::m2::import_local_files,
             // M3: Custom templates, EasyScholar 41 metrics, Batch analysis scheduler

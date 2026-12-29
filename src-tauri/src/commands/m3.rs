@@ -62,10 +62,14 @@ pub async fn delete_template(state: State<'_, AppState>, template_id: String) ->
 pub async fn preview_template_prompt(
     input: SaveTemplateInput,
     sample_abstract: Option<String>,
+    include_translation: Option<bool>,
 ) -> AppResult<TemplatePromptPreview> {
-    tokio::task::spawn_blocking(move || templates::preview_template_prompt(input, sample_abstract))
-        .await
-        .map_err(|err| AppError::Internal(format!("模板预览任务异常：{err}")))?
+    let inc_trans = include_translation.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        templates::preview_template_prompt(input, sample_abstract, inc_trans)
+    })
+    .await
+    .map_err(|err| AppError::Internal(format!("模板预览任务异常：{err}")))?
 }
 
 #[tauri::command]
@@ -156,6 +160,7 @@ async fn resolve_batch_run_config(
         .run(move |conn| repo::get_provider(conn, &pid_lookup))
         .await?
         .ok_or_else(|| AppError::NotFound("批量分析模型槽位对应的接入商不存在".into()))?;
+    repo::ensure_provider_enabled(&provider, "启动批量文献分析")?;
 
     let api_key = state
         .secrets
@@ -246,7 +251,7 @@ async fn launch_batch_task_checked(
                 .template_id
                 .as_deref()
                 .ok_or_else(|| AppError::Validation("该项目尚未绑定分析模板".into()))?;
-            let _ = templates::get_template(conn, tid)?;
+            let _ = templates::get_template_including_deleted(conn, tid)?;
             Ok(())
         })
         .await?;
@@ -444,6 +449,9 @@ pub async fn pause_all_and_exit(app: AppHandle, state: State<'_, AppState>) -> A
     } else {
         vec![]
     };
+    if let Ok(mut active) = state.active_downloads.lock() {
+        active.clear();
+    }
 
     let paused_ids = state.batch_runtime.pause_all_active("user_closed_window");
     if !paused_ids.is_empty() || !cancelled_dl_ids.is_empty() {
@@ -457,9 +465,10 @@ pub async fn pause_all_and_exit(app: AppHandle, state: State<'_, AppState>) -> A
                         rusqlite::params![pid, now],
                     );
                 }
+                // H4: Reset interrupted downloads to `idle` rather than `paused`
                 for pid in cancelled_dl_ids {
                     let _ = conn.execute(
-                        "UPDATE projects SET status = 'paused', pause_reason = 'user_closed_window', updated_at = ?2 WHERE id = ?1 AND status = 'downloading'",
+                        "UPDATE projects SET status = 'idle', pause_reason = NULL, updated_at = ?2 WHERE id = ?1 AND status = 'downloading'",
                         rusqlite::params![pid, now],
                     );
                 }

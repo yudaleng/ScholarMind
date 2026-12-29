@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -193,6 +193,7 @@ pub struct AppSettings {
     pub default_download_limit: u32,
     pub disable_thinking_for_reasoning_models: bool,
     pub include_translation_in_analysis: bool,
+    pub enable_screening_mode: bool,
     pub theme: String,
     pub language: String,
     pub onboarding_completed: bool,
@@ -215,6 +216,7 @@ impl Default for AppSettings {
             default_download_limit: 20,
             disable_thinking_for_reasoning_models: true,
             include_translation_in_analysis: true,
+            enable_screening_mode: false,
             theme: "system".to_string(),
             language: "zh-CN".to_string(),
             onboarding_completed: false,
@@ -244,6 +246,7 @@ pub struct UpdateAppSettingsInput {
     pub default_download_limit: Option<u32>,
     pub disable_thinking_for_reasoning_models: Option<bool>,
     pub include_translation_in_analysis: Option<bool>,
+    pub enable_screening_mode: Option<bool>,
     pub theme: Option<String>,
     pub language: Option<String>,
     pub onboarding_completed: Option<bool>,
@@ -277,6 +280,8 @@ pub struct TemplateDto {
     pub name: String,
     pub version: i64,
     pub is_builtin: bool,
+    #[serde(default)]
+    pub is_deleted: bool,
     pub description: String,
     pub output_language: String,
     pub fields: Vec<TemplateField>,
@@ -385,11 +390,13 @@ pub struct ProjectSummaryDto {
     pub pause_reason: Option<String>,
     pub paper_count: i64,
     pub analyzed_count: i64,
+    pub translated_count: i64,
     pub reused_cache_count: i64,
     pub include_count: i64,
     pub exclude_count: i64,
     pub maybe_count: i64,
     pub unreviewed_count: i64,
+    pub cost_by_currency: BTreeMap<String, f64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -451,6 +458,7 @@ pub struct ProjectDetailDto {
     pub project: ProjectSummaryDto,
     pub quality: DataQualityAudit,
     pub bound_template: Option<TemplateDto>,
+    pub cost_by_currency: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -757,6 +765,10 @@ pub struct BatchProgressSnapshot {
     pub metrics_skipped: bool,
     pub analysis_total: usize,
     pub analysis_done: usize,
+    pub run_queue_total: usize,
+    pub run_queue_done: usize,
+    pub project_total_papers: usize,
+    pub project_succeeded_total: usize,
     pub succeeded_count: usize,
     pub cached_count: usize,
     pub failed_count: usize,
@@ -766,8 +778,20 @@ pub struct BatchProgressSnapshot {
     pub total_completion_tokens: i64,
     pub estimated_cost_usd: f64,
     pub cost_currency: Option<String>,
+    pub cost_by_currency: BTreeMap<String, f64>,
     pub top_failure_reasons: Vec<FailureReasonCount>,
     pub logs: Vec<BatchLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummaryDto {
+    pub total_unique_papers: i64,
+    pub total_cached_journals: i64,
+    pub total_cache_reused_analyses: i64,
+    pub active_batches: Vec<BatchProgressSnapshot>,
+    pub active_downloads: Vec<PubMedDownloadProgressEvent>,
+    pub recent_projects: Vec<ProjectSummaryDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -791,9 +815,11 @@ pub struct AnalysisDetailDto {
     pub ai_abstract_zh: Option<String>,
     pub edited_title_zh: Option<String>,
     pub edited_abstract_zh: Option<String>,
+    pub has_manual_edits: bool,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub cost_currency: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
     pub updated_at: i64,
@@ -963,13 +989,15 @@ pub struct AppRuntimeInfo {
     pub log_dir: String,
     pub auto_check_updates: bool,
     pub update_feed_url: String,
+    pub default_update_feed_url: String,
+    pub official_releases_page_url: String,
     pub last_update_check_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheckResult {
-    /// "unconfigured" | "up_to_date" | "update_available" | "throttled" | "error"
+    /// "unconfigured" | "up_to_date" | "update_available" | "no_release" | "throttled" | "error"
     pub status: String,
     pub current_version: String,
     pub latest_version: Option<String>,
