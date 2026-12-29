@@ -333,3 +333,269 @@ pub struct DiagnosticsReport {
     pub providers: Vec<ProviderDiagnosticSummary>,
     pub settings: AppSettings,
 }
+
+// ── M2: Multi-Project, PubMed, Importers & Dedup Models ───────────────────
+
+#[derive(Debug, Clone)]
+pub struct PaperCandidate {
+    pub pmid: Option<String>,
+    pub doi: Option<String>,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub journal_full: Option<String>,
+    pub journal_abbr: Option<String>,
+    pub publication_year: Option<i64>,
+    pub keywords: Vec<String>,
+    pub abstract_text: Option<String>,
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
+    pub raw_record: Option<String>,
+    pub source_type: String,
+    pub source_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummaryDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source_mode: String,
+    pub query_question: Option<String>,
+    pub ai_generated_query: Option<String>,
+    pub executed_query: Option<String>,
+    pub pubmed_hit_count: Option<i64>,
+    pub download_limit: i64,
+    pub template_id: Option<String>,
+    pub template_version: Option<i64>,
+    pub template_name: Option<String>,
+    pub selected_metrics: Vec<String>,
+    pub status: String,
+    pub pause_reason: Option<String>,
+    pub paper_count: i64,
+    pub analyzed_count: i64,
+    pub reused_cache_count: i64,
+    pub include_count: i64,
+    pub exclude_count: i64,
+    pub maybe_count: i64,
+    pub unreviewed_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub source_mode: Option<String>,
+    pub template_id: Option<String>,
+    pub download_limit: Option<i64>,
+    #[serde(default)]
+    pub selected_metrics: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub source_mode: Option<String>,
+    pub template_id: Option<String>,
+    pub download_limit: Option<i64>,
+    pub selected_metrics: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataQualityAudit {
+    pub total_papers: i64,
+    pub reused_cache_count: i64,
+    pub source_breakdown: HashMap<String, i64>,
+    pub title_covered: i64,
+    pub authors_covered: i64,
+    pub journal_covered: i64,
+    pub doi_covered: i64,
+    pub abstract_covered: i64,
+    pub title_missing: i64,
+    pub authors_missing: i64,
+    pub journal_missing: i64,
+    pub doi_missing: i64,
+    pub abstract_missing: i64,
+    pub title_rate: f64,
+    pub authors_rate: f64,
+    pub journal_rate: f64,
+    pub doi_rate: f64,
+    pub abstract_rate: f64,
+    pub overall_completeness: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDetailDto {
+    pub project: ProjectSummaryDto,
+    pub quality: DataQualityAudit,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPapersQuery {
+    pub search: Option<String>,
+    pub source_type: Option<String>,
+    pub sort_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPaperItemDto {
+    pub paper_id: String,
+    pub project_paper_id: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub journal_full: Option<String>,
+    pub journal_abbr: Option<String>,
+    pub publication_year: Option<i64>,
+    pub doi: Option<String>,
+    pub pmid: Option<String>,
+    pub has_abstract: bool,
+    pub source_type: String,
+    pub source_file: Option<String>,
+    pub screening_status: String,
+    pub screening_note: Option<String>,
+    pub reused_from_cache: bool,
+    pub active_analysis_id: Option<String>,
+    pub analysis_status: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisSummaryDto {
+    pub id: String,
+    pub template_id: String,
+    pub template_version: i64,
+    pub model_id: String,
+    pub status: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPaperDetailDto {
+    pub paper_id: String,
+    pub project_paper_id: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub journal_full: Option<String>,
+    pub journal_abbr: Option<String>,
+    pub publication_year: Option<i64>,
+    pub doi: Option<String>,
+    pub pmid: Option<String>,
+    pub keywords: Vec<String>,
+    pub abstract_text: Option<String>,
+    pub extra_fields: serde_json::Value,
+    pub source_type: String,
+    pub source_file: Option<String>,
+    pub screening_status: String,
+    pub screening_note: Option<String>,
+    pub reused_from_cache: bool,
+    pub analysis_summary: Option<AnalysisSummaryDto>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedQueryResult {
+    pub query: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub thinking_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PubMedSearchCountResult {
+    pub hit_count: u64,
+    pub web_env: String,
+    pub query_key: String,
+    pub query_translation: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PubMedDownloadRequest {
+    pub query: String,
+    pub question: Option<String>,
+    pub ai_generated_query: Option<String>,
+    pub limit: u32,
+    pub web_env: Option<String>,
+    pub query_key: Option<String>,
+    pub hit_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PubMedDownloadProgressEvent {
+    pub project_id: String,
+    pub fetched: usize,
+    pub target: usize,
+    pub inserted_new: usize,
+    pub deduplicated_merged: usize,
+    pub reused_cache: usize,
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PubMedDownloadSummary {
+    pub project_id: String,
+    pub fetched: usize,
+    pub target: usize,
+    pub inserted_new: usize,
+    pub deduplicated_merged: usize,
+    pub reused_cache: usize,
+    pub cancelled: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedImportFile {
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub detected_source_type: String,
+    pub supported: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFileItem {
+    pub path: String,
+    pub source_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileImportSummary {
+    pub path: String,
+    pub file_name: String,
+    pub source_type: String,
+    pub parsed_count: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatchResult {
+    pub project_id: String,
+    pub total_parsed: usize,
+    pub inserted_new: usize,
+    pub deduplicated_merged: usize,
+    pub reused_cache: usize,
+    pub files: Vec<FileImportSummary>,
+    pub warnings: Vec<String>,
+}

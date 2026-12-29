@@ -1,3 +1,5 @@
+pub mod m2;
+
 use std::collections::HashMap;
 use std::fs;
 
@@ -473,6 +475,8 @@ mod tests {
             db,
             secrets,
             http_client: build_http_client().unwrap(),
+            ncbi_limiter: crate::pubmed::NcbiRateLimiter::new(),
+            download_tokens: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             app_data_dir: dir.path().to_path_buf(),
             log_dir: dir.path().join("logs"),
         };

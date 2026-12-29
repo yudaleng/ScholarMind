@@ -1,16 +1,24 @@
 pub mod commands;
 pub mod db;
+pub mod dedup;
 pub mod error;
+pub mod importers;
 pub mod llm;
 pub mod models;
+pub mod projects;
+pub mod pubmed;
 pub mod secrets;
 pub mod state;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use tauri::Manager;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
 use crate::db::{repo, Database};
 use crate::llm::client::build_http_client;
+use crate::pubmed::NcbiRateLimiter;
 use crate::secrets::SecretManager;
 use crate::state::AppState;
 
@@ -51,6 +59,12 @@ pub fn run() {
             let db = Database::open(&db_path)
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
 
+            // Startup self-healing: recover projects stuck in 'downloading' state
+            let _ = tauri::async_runtime::block_on(async {
+                db.run(|conn| projects::recover_stale_downloading_projects(conn))
+                    .await
+            });
+
             let preferred_backend = tauri::async_runtime::block_on(async {
                 db.run(|conn| repo::get_secret_backend_preference(conn))
                     .await
@@ -74,6 +88,8 @@ pub fn run() {
                 db,
                 secrets,
                 http_client,
+                ncbi_limiter: NcbiRateLimiter::new(),
+                download_tokens: Arc::new(Mutex::new(HashMap::new())),
                 app_data_dir,
                 log_dir,
             });
@@ -97,6 +113,22 @@ pub fn run() {
             commands::reset_secret_vault,
             commands::open_log_dir,
             commands::export_diagnostics,
+            // M2: Multi-project, PubMed online, Local multi-format importers
+            commands::m2::list_projects,
+            commands::m2::create_project,
+            commands::m2::update_project,
+            commands::m2::clone_project_config,
+            commands::m2::delete_project,
+            commands::m2::get_project_detail,
+            commands::m2::list_project_papers,
+            commands::m2::get_project_paper_detail,
+            commands::m2::remove_project_papers,
+            commands::m2::generate_pubmed_query,
+            commands::m2::search_pubmed_count,
+            commands::m2::download_pubmed_papers,
+            commands::m2::cancel_pubmed_download,
+            commands::m2::inspect_import_files,
+            commands::m2::import_local_files,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ScholarMind Desktop");
