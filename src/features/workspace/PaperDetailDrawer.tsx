@@ -2,13 +2,17 @@ import * as React from "react";
 import {
   AlertTriangle,
   Award,
+  Check,
   ChevronDown,
   ChevronUp,
   ExternalLink,
   Loader2,
+  Pencil,
   RotateCcw,
+  Save,
   Sparkles,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
 
@@ -17,12 +21,15 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { getMetricShortLabel } from "@/lib/metrics";
 import { formatSourceTypeLabel } from "@/lib/quality";
+import { SCREENING_STATUS_OPTIONS } from "@/lib/reviewHelpers";
 import { api } from "@/lib/tauri";
+import { cn } from "@/lib/utils";
 import type {
   AnalysisDetailDto,
   JournalMetricsDto,
   MetricDefinition,
   ProjectPaperDetailDto,
+  ScreeningStatus,
   TemplateDto,
 } from "@/types/ipc";
 
@@ -34,6 +41,16 @@ interface PaperDetailDrawerProps {
   boundTemplate: TemplateDto | null;
   loading: boolean;
   onClose: () => void;
+  onUpdateScreening: (
+    paperId: string,
+    status: ScreeningStatus,
+    note?: string,
+  ) => Promise<void>;
+  onSavePaperEdits: (
+    paperId: string,
+    editedJson: Record<string, unknown>,
+  ) => Promise<void>;
+  onResetPaperEdits: (paperId: string) => Promise<void>;
   onForceRerun: (paperId: string) => void;
   onRemoveFromProject: (paperId: string) => void;
 }
@@ -46,11 +63,29 @@ export function PaperDetailDrawer({
   boundTemplate,
   loading,
   onClose,
+  onUpdateScreening,
+  onSavePaperEdits,
+  onResetPaperEdits,
   onForceRerun,
   onRemoveFromProject,
 }: PaperDetailDrawerProps) {
   const [showExtra, setShowExtra] = React.useState(false);
   const [showRawAi, setShowRawAi] = React.useState(false);
+
+  const [noteDraft, setNoteDraft] = React.useState("");
+  const [savingNote, setSavingNote] = React.useState(false);
+
+  const [editingFieldKey, setEditingFieldKey] = React.useState<string | null>(
+    null,
+  );
+  const [fieldDraft, setFieldDraft] = React.useState("");
+  const [savingField, setSavingField] = React.useState(false);
+
+  React.useEffect(() => {
+    setNoteDraft(detail?.screeningNote ?? "");
+    setEditingFieldKey(null);
+    setFieldDraft("");
+  }, [detail?.paperId, detail?.screeningNote]);
 
   if (loading) {
     return (
@@ -64,10 +99,27 @@ export function PaperDetailDrawer({
   if (!detail) {
     return (
       <aside className="flex h-full flex-col items-center justify-center rounded-lg border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)]/50 p-6 text-center text-xs text-[var(--text-muted)]">
-        点击左侧任意文献查看完整题录、期刊指标与 AI 结构化提取结果
+        点击左侧任意文献（或按 ↑/↓ / j/k）查看题录、初筛标记与人工修订字段
       </aside>
     );
   }
+
+  const currentStatus = (detail.screeningStatus ||
+    "unreviewed") as ScreeningStatus;
+  const noteDirty = noteDraft !== (detail.screeningNote ?? "");
+
+  const handleScreeningClick = async (nextStatus: ScreeningStatus) => {
+    await onUpdateScreening(detail.paperId, nextStatus, noteDraft);
+  };
+
+  const handleSaveNote = async () => {
+    setSavingNote(true);
+    try {
+      await onUpdateScreening(detail.paperId, currentStatus, noteDraft);
+    } finally {
+      setSavingNote(false);
+    }
+  };
 
   const extraEntries = Object.entries(detail.extraFields ?? {}).filter(
     ([, val]) => val !== null && val !== undefined && String(val).trim() !== "",
@@ -77,8 +129,43 @@ export function PaperDetailDrawer({
     ? Object.entries(journalMetrics.metrics).filter(([, v]) => Boolean(v))
     : [];
 
-  const activeJson =
-    analysisDetail?.editedJson ?? analysisDetail?.structuredJson ?? null;
+  const structuredObj = analysisDetail?.structuredJson ?? {};
+  const editedObj = analysisDetail?.editedJson ?? null;
+  const isEdited = Boolean(editedObj && Object.keys(editedObj).length > 0);
+  const effectiveMap: Record<string, unknown> = {
+    ...structuredObj,
+    ...(editedObj ?? {}),
+  };
+
+  const beginEditField = (key: string, currentVal: unknown) => {
+    setEditingFieldKey(key);
+    if (currentVal === null || currentVal === undefined) {
+      setFieldDraft("");
+    } else if (Array.isArray(currentVal)) {
+      setFieldDraft(currentVal.join("；"));
+    } else {
+      setFieldDraft(String(currentVal));
+    }
+  };
+
+  const handleSaveFieldEdit = async (key: string) => {
+    setSavingField(true);
+    try {
+      const nextEdited: Record<string, unknown> = {
+        ...(editedObj ?? {}),
+        [key]: fieldDraft.trim().length > 0 ? fieldDraft.trim() : null,
+      };
+      await onSavePaperEdits(detail.paperId, nextEdited);
+      setEditingFieldKey(null);
+    } finally {
+      setSavingField(false);
+    }
+  };
+
+  const templateFields = boundTemplate?.fields ?? [];
+  const extraAiKeys = Object.keys(effectiveMap).filter(
+    (k) => !templateFields.some((f) => f.key === k),
+  );
 
   return (
     <aside className="flex h-full flex-col overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)]">
@@ -94,7 +181,13 @@ export function PaperDetailDrawer({
           {detail.reusedFromCache && (
             <Badge variant="success">
               <Sparkles className="h-3 w-3" />
-              已复用缓存 · 零耗费
+              缓存复用 · 零耗费
+            </Badge>
+          )}
+          {isEdited && (
+            <Badge variant="default">
+              <Pencil className="h-2.5 w-2.5" />
+              已人工修订
             </Badge>
           )}
         </div>
@@ -110,6 +203,74 @@ export function PaperDetailDrawer({
 
       {/* Scrollable Body */}
       <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        {/* Top Screening Segmented Bar & Note */}
+        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/35 p-3 space-y-2.5">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
+            <span>文献初筛判定</span>
+            <span className="font-normal text-[var(--text-muted)]">
+              快捷键 1 / 2 / 3 / 0
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-1.5">
+            {SCREENING_STATUS_OPTIONS.map((opt) => {
+              const active = currentStatus === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => void handleScreeningClick(opt.value)}
+                  className={cn(
+                    "flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer",
+                    active
+                      ? opt.value === "include"
+                        ? "border-[var(--status-success)] bg-[var(--status-success-bg)] text-[var(--status-success)]"
+                        : opt.value === "exclude"
+                          ? "border-[var(--status-danger)] bg-[var(--status-danger-bg)] text-[var(--status-danger)]"
+                          : opt.value === "maybe"
+                            ? "border-[var(--status-warning)] bg-[var(--status-warning-bg)] text-[var(--status-warning)]"
+                            : "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                      : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  {opt.label}
+                  <span className="font-mono-code text-[10px] opacity-70">
+                    {opt.shortcut}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="space-y-1.5">
+            <textarea
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+              rows={2}
+              placeholder="输入纳入/排除理由或个人批注…"
+              className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+            />
+            {noteDirty && (
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 text-[11px]"
+                  disabled={savingNote}
+                  onClick={() => void handleSaveNote()}
+                >
+                  {savingNote ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Save className="h-3 w-3" />
+                  )}
+                  保存初筛备注
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Title & Metadata */}
         <div>
           <h3 className="text-sm font-semibold leading-snug text-[var(--text-primary)]">
             {detail.title}
@@ -194,132 +355,211 @@ export function PaperDetailDrawer({
           </div>
         )}
 
-        {/* AI Structured Extraction Result Card */}
+        {/* AI Structured Extraction Result Card with Per-Field CoW Editing */}
         <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/30 p-3.5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold">
               <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              AI 结构化提取结果
+              结构化提取与人工修订
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 text-[11px]"
-              onClick={() => onForceRerun(detail.paperId)}
-            >
-              <RotateCcw className="h-3 w-3" />
-              强制重跑此篇
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {isEdited && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-[11px] text-[var(--status-warning)]"
+                  onClick={() => void onResetPaperEdits(detail.paperId)}
+                >
+                  <Undo2 className="h-3 w-3" />
+                  还原 AI 原值
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11px]"
+                onClick={() => onForceRerun(detail.paperId)}
+              >
+                <RotateCcw className="h-3 w-3" />
+                强制重跑
+              </Button>
+            </div>
           </div>
 
-          {!analysisDetail ? (
-            <p className="text-xs text-[var(--text-muted)]">
-              尚无绑定当前模板的分析结果，可在顶部点击「开始批量分析」或直接「强制重跑此篇」。
-            </p>
-          ) : (
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <Badge
-                  variant={
-                    analysisDetail.status === "succeeded"
-                      ? "success"
-                      : analysisDetail.status === "unknown_billed"
-                        ? "warning"
-                        : analysisDetail.status === "failed"
-                          ? "danger"
-                          : "default"
-                  }
-                >
-                  {analysisDetail.status === "succeeded"
-                    ? "已成功"
+          {detail.reusedFromCache && (
+            <div className="rounded-md border border-[var(--accent-primary)]/20 bg-[var(--accent-soft)]/50 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+              当前结果复用自跨项目缓存；人工编辑任意字段时将自动执行
+              Copy-on-Write 为本项目派生独立副本，绝不修改其他项目快照。
+            </div>
+          )}
+
+          {analysisDetail && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <Badge
+                variant={
+                  analysisDetail.status === "succeeded"
+                    ? "success"
                     : analysisDetail.status === "unknown_billed"
-                      ? "结果未知 · 可能已计费"
+                      ? "warning"
                       : analysisDetail.status === "failed"
-                        ? "失败"
-                        : analysisDetail.status}
-                </Badge>
-                <span className="font-mono-code text-[var(--text-muted)]">
-                  {analysisDetail.modelId} · 尝试 {analysisDetail.attempts} 次
-                </span>
-              </div>
+                        ? "danger"
+                        : "default"
+                }
+              >
+                {analysisDetail.status === "succeeded"
+                  ? "已成功"
+                  : analysisDetail.status === "unknown_billed"
+                    ? "结果未知 · 可能已计费"
+                    : analysisDetail.status === "failed"
+                      ? "失败"
+                      : analysisDetail.status}
+              </Badge>
+              <span className="font-mono-code text-[var(--text-muted)]">
+                {analysisDetail.modelId} · 尝试 {analysisDetail.attempts} 次
+              </span>
+            </div>
+          )}
 
-              {analysisDetail.errorMessage && (
-                <div className="flex items-start gap-1.5 rounded-md border border-[var(--status-warning)]/30 bg-[var(--status-warning-bg)] px-2.5 py-2 text-[11px] text-[var(--status-warning)]">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>{analysisDetail.errorMessage}</span>
-                </div>
-              )}
+          {analysisDetail?.errorMessage && (
+            <div className="flex items-start gap-1.5 rounded-md border border-[var(--status-warning)]/30 bg-[var(--status-warning-bg)] px-2.5 py-2 text-[11px] text-[var(--status-warning)]">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{analysisDetail.errorMessage}</span>
+            </div>
+          )}
 
-              {activeJson && (
-                <div className="space-y-2">
-                  {(boundTemplate?.fields ?? []).map((f) => {
-                    const val = activeJson[f.key];
-                    const display =
-                      val === null || val === undefined || val === ""
-                        ? "未报告 (null)"
-                        : Array.isArray(val)
-                          ? val.join("；")
-                          : String(val);
-                    return (
-                      <div
-                        key={f.key}
-                        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
-                      >
-                        <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                          {f.label}
-                        </div>
-                        <div className="mt-1 whitespace-pre-line text-xs leading-relaxed text-[var(--text-primary)]">
-                          {display}
-                        </div>
-                      </div>
-                    );
-                  })}
+          {templateFields.length > 0 ? (
+            <div className="space-y-2">
+              {templateFields.map((f) => {
+                const rawVal = effectiveMap[f.key];
+                const isFieldEdited = Boolean(
+                  editedObj && Object.prototype.hasOwnProperty.call(editedObj, f.key),
+                );
+                const isEditingThis = editingFieldKey === f.key;
+                const display =
+                  rawVal === null || rawVal === undefined || rawVal === ""
+                    ? "未报告 (null)"
+                    : Array.isArray(rawVal)
+                      ? rawVal.join("；")
+                      : String(rawVal);
 
-                  {/* Render any extra JSON keys not in current bound template */}
-                  {Object.entries(activeJson)
-                    .filter(
-                      ([k]) =>
-                        !(boundTemplate?.fields ?? []).some((f) => f.key === k),
-                    )
-                    .map(([k, val]) => (
-                      <div
-                        key={k}
-                        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
-                      >
-                        <div className="font-mono-code text-[11px] font-semibold text-[var(--text-muted)]">
-                          {k}
-                        </div>
-                        <div className="mt-1 whitespace-pre-line text-xs text-[var(--text-primary)]">
-                          {val === null || val === undefined
-                            ? "null"
-                            : String(val)}
-                        </div>
-                      </div>
-                    ))}
-                </div>
-              )}
-
-              {analysisDetail.rawResponse && (
-                <div className="rounded-md border border-[var(--border-subtle)]">
-                  <button
-                    type="button"
-                    onClick={() => setShowRawAi((v) => !v)}
-                    className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <span>原始 AI 响应文本</span>
-                    {showRawAi ? (
-                      <ChevronUp className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5" />
+                return (
+                  <div
+                    key={f.key}
+                    className={cn(
+                      "rounded-md border bg-[var(--bg-surface)] px-3 py-2",
+                      isFieldEdited
+                        ? "border-[var(--accent-primary)]/40"
+                        : "border-[var(--border-subtle)]",
                     )}
-                  </button>
-                  {showRawAi && (
-                    <pre className="font-mono-code max-h-48 overflow-auto whitespace-pre-wrap border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[10px] text-[var(--text-secondary)]">
-                      {analysisDetail.rawResponse}
-                    </pre>
-                  )}
-                </div>
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+                        <span>{f.label}</span>
+                        {isFieldEdited && (
+                          <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9px] font-medium text-[var(--accent-primary)]">
+                            人工修订
+                          </span>
+                        )}
+                      </div>
+                      {!isEditingThis && (
+                        <button
+                          type="button"
+                          onClick={() => beginEditField(f.key, rawVal)}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <Pencil className="h-2.5 w-2.5" />
+                          编辑
+                        </button>
+                      )}
+                    </div>
+
+                    {isEditingThis ? (
+                      <div className="mt-1.5 space-y-1.5">
+                        <textarea
+                          value={fieldDraft}
+                          onChange={(e) => setFieldDraft(e.target.value)}
+                          rows={3}
+                          className="w-full rounded border border-[var(--accent-primary)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)] focus:outline-none"
+                          autoFocus
+                        />
+                        <div className="flex justify-end gap-1.5">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 text-[11px]"
+                            onClick={() => setEditingFieldKey(null)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-6 text-[11px]"
+                            disabled={savingField}
+                            onClick={() => void handleSaveFieldEdit(f.key)}
+                          >
+                            {savingField ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Check className="h-3 w-3" />
+                            )}
+                            保存修订
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-1 whitespace-pre-line text-xs leading-relaxed text-[var(--text-primary)]">
+                        {display}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {extraAiKeys.map((k) => {
+                const val = effectiveMap[k];
+                return (
+                  <div
+                    key={k}
+                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
+                  >
+                    <div className="font-mono-code text-[11px] font-semibold text-[var(--text-muted)]">
+                      {k}
+                    </div>
+                    <div className="mt-1 whitespace-pre-line text-xs text-[var(--text-primary)]">
+                      {val === null || val === undefined ? "null" : String(val)}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-xs text-[var(--text-muted)]">
+              当前项目尚未绑定提取模板，或尚无分析结果。
+            </p>
+          )}
+
+          {analysisDetail?.rawResponse && (
+            <div className="rounded-md border border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => setShowRawAi((v) => !v)}
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <span>原始 AI 响应文本</span>
+                {showRawAi ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+              {showRawAi && (
+                <pre className="font-mono-code max-h-48 overflow-auto whitespace-pre-wrap border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[10px] text-[var(--text-secondary)]">
+                  {analysisDetail.rawResponse}
+                </pre>
               )}
             </div>
           )}

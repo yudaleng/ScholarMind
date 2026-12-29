@@ -65,6 +65,7 @@ export const zhCN = {
       slots: "双模型槽位",
       datasources: "PubMed & EasyScholar",
       batch: "批量默认参数",
+      backup: "备份与迁移",
       security: "安全与诊断",
       appearance: "外观与语言",
     },

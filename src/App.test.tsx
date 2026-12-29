@@ -172,6 +172,15 @@ describe("ScholarMind App M1 workbench", () => {
       expect(screen.getByText("已配置接入商")).toBeInTheDocument();
       expect(screen.getAllByText("硅基流动").length).toBeGreaterThan(0);
     });
+
+    // Navigate to Backup & Migration tab inside Settings
+    await user.click(screen.getByRole("tab", { name: "备份与迁移" }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("零密钥便携归档设计（安全可分享）"),
+      ).toBeInTheDocument();
+      expect(screen.getByText("一键导出整库备份")).toBeInTheDocument();
+    });
   });
 
   it("opens onboarding wizard automatically on first launch when onboardingCompleted is false", async () => {

@@ -65,6 +65,7 @@ export const enUS = {
       slots: "Model Slots",
       datasources: "PubMed & EasyScholar",
       batch: "Batch Defaults",
+      backup: "Backup & Migration",
       security: "Security & Diagnostics",
       appearance: "Appearance & Language",
     },

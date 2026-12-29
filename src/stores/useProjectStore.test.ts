@@ -1,8 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { DEFAULT_REVIEW_FILTER } from "@/lib/reviewHelpers";
 import { api } from "@/lib/tauri";
 import { useProjectStore } from "@/stores/useProjectStore";
-import type { ProjectDetailDto, ProjectSummaryDto } from "@/types/ipc";
+import type {
+  ProjectDetailDto,
+  ProjectSummaryDto,
+  ReviewPaperRowDto,
+} from "@/types/ipc";
 
 const sampleProject: ProjectSummaryDto = {
   id: "proj-1",
@@ -17,7 +22,7 @@ const sampleProject: ProjectSummaryDto = {
   templateId: "tpl-1",
   templateVersion: 1,
   templateName: "通用科研摘要精读",
-  selectedMetrics: [],
+  selectedMetrics: ["sciif", "xdu"],
   status: "idle",
   pauseReason: null,
   paperCount: 2,
@@ -56,6 +61,31 @@ const sampleDetail: ProjectDetailDto = {
   },
 };
 
+const sampleRow: ReviewPaperRowDto = {
+  paperId: "paper-1",
+  projectPaperId: "pp-1",
+  title: "Sample Paper",
+  authors: ["Alice Lin"],
+  journalFull: "Nature Medicine",
+  journalAbbr: "Nat Med",
+  publicationYear: 2025,
+  doi: "10.1038/test",
+  pmid: "39000001",
+  hasAbstract: true,
+  sourceType: "pubmed_online",
+  sourceFile: null,
+  screeningStatus: "unreviewed",
+  screeningNote: null,
+  reusedFromCache: true,
+  activeAnalysisId: "ana-1",
+  analysisStatus: "reused_cache",
+  isEdited: false,
+  impactFactor: 58.7,
+  selectedMetricsValues: { sciif: "58.7", xdu: "A类" },
+  effectiveFields: { core_conclusion: "AI original" },
+  createdAt: 1,
+};
+
 describe("useProjectStore", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -66,17 +96,17 @@ describe("useProjectStore", () => {
       projectDetail: null,
       papers: [],
       papersLoading: false,
-      searchText: "",
-      sourceFilter: "all",
-      sortBy: "imported_desc",
+      reviewFilter: { ...DEFAULT_REVIEW_FILTER },
+      selectedPaperIds: [],
       selectedPaperId: null,
       selectedPaperDetail: null,
+      selectedPaperAnalysis: null,
       paperDetailLoading: false,
       downloadProgress: null,
     });
   });
 
-  it("loads projects, selects first active project, and refreshes detail & papers", async () => {
+  it("loads projects, selects first active project, and refreshes detail & review rows", async () => {
     vi.spyOn(api, "listProjects").mockResolvedValue([sampleProject]);
     vi.spyOn(api, "getProjectDetail").mockResolvedValue(sampleDetail);
     vi.spyOn(api, "getProjectJournalMetrics").mockResolvedValue({});
@@ -101,28 +131,7 @@ describe("useProjectStore", () => {
       topFailureReasons: [],
       logs: [],
     });
-    vi.spyOn(api, "listProjectPapers").mockResolvedValue([
-      {
-        paperId: "paper-1",
-        projectPaperId: "pp-1",
-        title: "Sample Paper",
-        authors: ["Alice Lin"],
-        journalFull: "Nature Medicine",
-        journalAbbr: "Nat Med",
-        publicationYear: 2025,
-        doi: "10.1038/test",
-        pmid: "39000001",
-        hasAbstract: true,
-        sourceType: "pubmed_online",
-        sourceFile: null,
-        screeningStatus: "unreviewed",
-        screeningNote: null,
-        reusedFromCache: true,
-        activeAnalysisId: "ana-1",
-        analysisStatus: "succeeded",
-        createdAt: 1,
-      },
-    ]);
+    vi.spyOn(api, "listReviewPapers").mockResolvedValue([sampleRow]);
 
     await useProjectStore.getState().loadProjects();
 
@@ -132,6 +141,96 @@ describe("useProjectStore", () => {
     expect(state.projectDetail?.quality.overallCompleteness).toBe(90);
     expect(state.papers).toHaveLength(1);
     expect(state.papers[0]?.reusedFromCache).toBe(true);
+    expect(state.papers[0]?.impactFactor).toBe(58.7);
+  });
+
+  it("updates screening counts and applies CoW manual edits & reset cleanly", async () => {
+    useProjectStore.setState({
+      projects: [sampleProject],
+      activeProjectId: "proj-1",
+      projectDetail: sampleDetail,
+      papers: [sampleRow],
+      selectedPaperId: "paper-1",
+    });
+
+    vi.spyOn(api, "updatePaperScreening").mockResolvedValue({
+      updatedCount: 1,
+      includeCount: 1,
+      excludeCount: 0,
+      maybeCount: 0,
+      unreviewedCount: 1,
+    });
+
+    await useProjectStore
+      .getState()
+      .updateScreening(["paper-1"], "include", "强相关");
+
+    expect(useProjectStore.getState().papers[0]?.screeningStatus).toBe(
+      "include",
+    );
+    expect(useProjectStore.getState().papers[0]?.screeningNote).toBe("强相关");
+    expect(useProjectStore.getState().projectDetail?.project.includeCount).toBe(
+      1,
+    );
+
+    vi.spyOn(api, "savePaperAnalysisEdits").mockResolvedValue({
+      id: "ana-cow-2",
+      paperId: "paper-1",
+      projectId: "proj-1",
+      templateId: "tpl-1",
+      templateVersion: 1,
+      providerId: "prov-1",
+      modelId: "deepseek",
+      status: "succeeded",
+      attempts: 1,
+      rawResponse: "raw",
+      structuredJson: { core_conclusion: "AI original" },
+      editedJson: { core_conclusion: "Human edited" },
+      promptTokens: 100,
+      completionTokens: 50,
+      estimatedCostUsd: 0.001,
+      errorCode: null,
+      errorMessage: null,
+      updatedAt: 10,
+    });
+
+    await useProjectStore
+      .getState()
+      .savePaperEdits("paper-1", { core_conclusion: "Human edited" });
+
+    const afterEdit = useProjectStore.getState();
+    expect(afterEdit.papers[0]?.isEdited).toBe(true);
+    expect(afterEdit.papers[0]?.reusedFromCache).toBe(false);
+    expect(afterEdit.papers[0]?.effectiveFields.core_conclusion).toBe(
+      "Human edited",
+    );
+
+    vi.spyOn(api, "resetPaperAnalysisEdits").mockResolvedValue({
+      id: "ana-cow-2",
+      paperId: "paper-1",
+      projectId: "proj-1",
+      templateId: "tpl-1",
+      templateVersion: 1,
+      providerId: "prov-1",
+      modelId: "deepseek",
+      status: "succeeded",
+      attempts: 1,
+      rawResponse: "raw",
+      structuredJson: { core_conclusion: "AI original" },
+      editedJson: null,
+      promptTokens: 100,
+      completionTokens: 50,
+      estimatedCostUsd: 0.001,
+      errorCode: null,
+      errorMessage: null,
+      updatedAt: 11,
+    });
+
+    await useProjectStore.getState().resetPaperEdits("paper-1");
+    expect(useProjectStore.getState().papers[0]?.isEdited).toBe(false);
+    expect(
+      useProjectStore.getState().papers[0]?.effectiveFields.core_conclusion,
+    ).toBe("AI original");
   });
 
   it("creates and deletes projects cleanly", async () => {
@@ -140,7 +239,7 @@ describe("useProjectStore", () => {
       .mockResolvedValueOnce([sampleProject])
       .mockResolvedValueOnce([]);
     vi.spyOn(api, "getProjectDetail").mockResolvedValue(sampleDetail);
-    vi.spyOn(api, "listProjectPapers").mockResolvedValue([]);
+    vi.spyOn(api, "listReviewPapers").mockResolvedValue([]);
     vi.spyOn(api, "getProjectJournalMetrics").mockResolvedValue({});
     vi.spyOn(api, "getBatchRuntimeStatus").mockResolvedValue({
       projectId: "proj-1",

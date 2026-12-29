@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AppearanceTab } from "@/features/settings/AppearanceTab";
+import { BackupMigrationTab } from "@/features/settings/BackupMigrationTab";
 import { BatchDefaultsTab } from "@/features/settings/BatchDefaultsTab";
 import { DataSourcesTab } from "@/features/settings/DataSourcesTab";
 import { ModelSlotsTab } from "@/features/settings/ModelSlotsTab";
@@ -37,6 +38,7 @@ export function SettingsPage() {
             {t("settings.tabs.datasources")}
           </TabsTrigger>
           <TabsTrigger value="batch">{t("settings.tabs.batch")}</TabsTrigger>
+          <TabsTrigger value="backup">{t("settings.tabs.backup")}</TabsTrigger>
           <TabsTrigger value="security">
             {t("settings.tabs.security")}
           </TabsTrigger>
@@ -56,6 +58,9 @@ export function SettingsPage() {
         </TabsContent>
         <TabsContent value="batch">
           <BatchDefaultsTab />
+        </TabsContent>
+        <TabsContent value="backup">
+          <BackupMigrationTab />
         </TabsContent>
         <TabsContent value="security">
           <SecurityDiagnosticsTab />

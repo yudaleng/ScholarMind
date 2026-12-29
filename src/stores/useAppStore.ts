@@ -24,6 +24,7 @@ export type SettingsTab =
   | "slots"
   | "datasources"
   | "batch"
+  | "backup"
   | "security"
   | "appearance";
 

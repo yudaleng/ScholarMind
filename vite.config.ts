@@ -19,6 +19,7 @@ export default defineConfig({
           if (!id.includes("node_modules")) return undefined;
           if (id.includes("lucide-react")) return "lucide-icons";
           if (id.includes("@radix-ui")) return "radix-ui";
+          if (id.includes("@tanstack")) return "tanstack";
           if (id.includes("i18next") || id.includes("zustand")) return "state-i18n";
           if (id.includes("@tauri-apps")) return "tauri-api";
           return "vendor";

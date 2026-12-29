@@ -7,6 +7,9 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AnalysisDetailDto,
   AppSettings,
+  BackupArchivePreview,
+  BackupExportResult,
+  BackupImportResult,
   BatchAnalysisOptions,
   BatchLogEntry,
   BatchPreparationSummary,
@@ -15,6 +18,9 @@ import type {
   CreateProjectInput,
   DiagnosticsReport,
   EasyScholarTestResult,
+  ExportFormat,
+  ExportProjectPapersRequest,
+  ExportResultDto,
   FetchModelsResult,
   GeneratedQueryResult,
   ImportBatchResult,
@@ -26,6 +32,7 @@ import type {
   PingResult,
   ProjectDetailDto,
   ProjectPaperDetailDto,
+  ProjectPaperFilter,
   ProjectPaperItemDto,
   ProjectPapersQuery,
   ProjectSummaryDto,
@@ -34,14 +41,17 @@ import type {
   PubMedDownloadRequest,
   PubMedDownloadSummary,
   PubMedSearchCountResult,
+  ReviewPaperRowDto,
   SaveProviderInput,
   SaveTemplateInput,
+  ScreeningUpdateResult,
   SecretBackendPreference,
   SecretBackendStatus,
   TemplateDto,
   TemplatePromptPreview,
   UpdateAppSettingsInput,
   UpdateProjectInput,
+  UpdateScreeningInput,
   VaultProtectionMode,
 } from "@/types/ipc";
 
@@ -345,6 +355,115 @@ export const api = {
       filters: [{ name: "JSON", extensions: ["json"] }],
     });
     return typeof chosen === "string" ? chosen : null;
+  },
+
+  // ── M4: Screening, CoW Edits, Multi-Dim Review, Export & Backup ─────────
+  updatePaperScreening: (input: UpdateScreeningInput) =>
+    invoke<ScreeningUpdateResult>("update_paper_screening", { input }),
+
+  savePaperAnalysisEdits: (
+    projectId: string,
+    paperId: string,
+    editedJson: Record<string, unknown>,
+  ) =>
+    invoke<AnalysisDetailDto>("save_paper_analysis_edits", {
+      projectId,
+      paperId,
+      editedJson,
+    }),
+
+  resetPaperAnalysisEdits: (projectId: string, paperId: string) =>
+    invoke<AnalysisDetailDto | null>("reset_paper_analysis_edits", {
+      projectId,
+      paperId,
+    }),
+
+  listReviewPapers: (projectId: string, filter?: ProjectPaperFilter) =>
+    invoke<ReviewPaperRowDto[]>("list_review_papers", {
+      projectId,
+      filter: filter ?? null,
+    }),
+
+  exportProjectPapers: (request: ExportProjectPapersRequest) =>
+    invoke<ExportResultDto>("export_project_papers", { request }),
+
+  openLocalFile: (path: string) => invoke<void>("open_local_file", { path }),
+
+  exportFullBackup: (outputPath: string) =>
+    invoke<BackupExportResult>("export_full_backup", { outputPath }),
+
+  exportProjectBundle: (projectId: string, outputPath: string) =>
+    invoke<BackupExportResult>("export_project_bundle", {
+      projectId,
+      outputPath,
+    }),
+
+  inspectBackupArchive: (archivePath: string) =>
+    invoke<BackupArchivePreview>("inspect_backup_archive", { archivePath }),
+
+  importBackupArchive: (archivePath: string) =>
+    invoke<BackupImportResult>("import_backup_archive", { archivePath }),
+
+  chooseExportSavePath: async (
+    format: ExportFormat,
+    defaultBaseName: string,
+  ): Promise<string | null> => {
+    if (!isTauriRuntime()) return null;
+    const map: Record<
+      ExportFormat,
+      { ext: string; name: string; title: string }
+    > = {
+      xlsx: {
+        ext: "xlsx",
+        name: "Excel 工作簿",
+        title: "导出文献为 Excel (.xlsx)",
+      },
+      csv: {
+        ext: "csv",
+        name: "CSV 表格 (UTF-8 BOM)",
+        title: "导出文献为 CSV (.csv)",
+      },
+      ris: {
+        ext: "ris",
+        name: "RIS 引文文件",
+        title: "导出文献为 RIS (.ris)",
+      },
+      bibtex: {
+        ext: "bib",
+        name: "BibTeX 引文文件",
+        title: "导出文献为 BibTeX (.bib)",
+      },
+    };
+    const meta = map[format];
+    const chosen = await save({
+      title: meta.title,
+      defaultPath: `${defaultBaseName}.${meta.ext}`,
+      filters: [{ name: meta.name, extensions: [meta.ext] }],
+    });
+    return typeof chosen === "string" ? chosen : null;
+  },
+
+  chooseBackupSavePath: async (
+    defaultBaseName: string,
+  ): Promise<string | null> => {
+    if (!isTauriRuntime()) return null;
+    const chosen = await save({
+      title: "保存 ScholarMind 无密钥备份包",
+      defaultPath: `${defaultBaseName}.scholarmind.zip`,
+      filters: [{ name: "ScholarMind 备份包", extensions: ["zip"] }],
+    });
+    return typeof chosen === "string" ? chosen : null;
+  },
+
+  chooseBackupArchiveFile: async (): Promise<string | null> => {
+    if (!isTauriRuntime()) return null;
+    const chosen = await open({
+      title: "选择 ScholarMind 备份或项目分享包 (.scholarmind.zip)",
+      multiple: false,
+      filters: [{ name: "ScholarMind 备份包", extensions: ["zip"] }],
+    });
+    if (!chosen) return null;
+    return Array.isArray(chosen) ? (chosen[0] ?? null) : chosen;
   },
 
   openExternalUrl: async (url: string): Promise<void> => {

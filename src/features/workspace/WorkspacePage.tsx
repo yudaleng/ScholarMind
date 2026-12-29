@@ -1,20 +1,20 @@
 import * as React from "react";
 import {
   AlertCircle,
+  Archive,
   ArrowRight,
   Award,
   BookOpen,
   CheckCircle2,
   Cpu,
   Database,
-  FileText,
+  Download,
   FolderPlus,
   Layers,
   Loader2,
   Pause,
   Play,
   Plus,
-  Search,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -29,7 +29,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -41,15 +40,21 @@ import { useToast } from "@/components/ui/toast";
 import { BatchConfirmDialog } from "@/features/workspace/BatchConfirmDialog";
 import { BatchMonitorPanel } from "@/features/workspace/BatchMonitorPanel";
 import { DataQualityPanel } from "@/features/workspace/DataQualityPanel";
+import { ExportDialog } from "@/features/workspace/ExportDialog";
 import { MetricsPickerDialog } from "@/features/workspace/MetricsPickerDialog";
 import { PaperDetailDrawer } from "@/features/workspace/PaperDetailDrawer";
-import { getMetricShortLabel } from "@/lib/metrics";
+import { PaperReviewTable } from "@/features/workspace/PaperReviewTable";
 import { formatSourceTypeLabel } from "@/lib/quality";
+import { sanitizeFileName } from "@/lib/reviewHelpers";
 import { api } from "@/lib/tauri";
-import { cn, extractErrorMessage } from "@/lib/utils";
+import { extractErrorMessage } from "@/lib/utils";
 import { useAppStore } from "@/stores/useAppStore";
 import { useProjectStore } from "@/stores/useProjectStore";
-import type { BatchAnalysisOptions, PaperSortBy } from "@/types/ipc";
+import type {
+  BatchAnalysisOptions,
+  ExportScope,
+  ScreeningStatus,
+} from "@/types/ipc";
 
 export function WorkspacePage() {
   const { t } = useTranslation();
@@ -71,21 +76,25 @@ export function WorkspacePage() {
     papersLoading,
     journalMetrics,
     batchSnapshot,
-    searchText,
-    sourceFilter,
-    sortBy,
+    reviewFilter,
+    selectedPaperIds,
     selectedPaperId,
     selectedPaperDetail,
     selectedPaperAnalysis,
     paperDetailLoading,
     createProject,
     updateProject,
-    setSearchText,
-    setSourceFilter,
-    setSortBy,
+    setReviewFilter,
+    resetReviewFilter,
     fetchPapersForActiveProject,
     refreshActiveProject,
+    togglePaperSelection,
+    setSelectedPaperIds,
+    clearPaperSelection,
     selectPaper,
+    updateScreening,
+    savePaperEdits,
+    resetPaperEdits,
     removePapersFromActiveProject,
     applyBatchSnapshot,
   } = useProjectStore();
@@ -93,22 +102,23 @@ export function WorkspacePage() {
 
   const [metricsDialogOpen, setMetricsDialogOpen] = React.useState(false);
   const [batchConfirmOpen, setBatchConfirmOpen] = React.useState(false);
+  const [exportDialogOpen, setExportDialogOpen] = React.useState(false);
+  const [exportInitialScope, setExportInitialScope] = React.useState<
+    ExportScope | undefined
+  >(undefined);
+  const [exportingBundle, setExportingBundle] = React.useState(false);
 
-  // Debounced search refresh
+  const filterKey = JSON.stringify(reviewFilter);
+  const activeProjectId = projectDetail?.project.id ?? null;
+
+  // Debounced multi-dimensional filter refresh
   React.useEffect(() => {
-    if (!projectDetail) return;
+    if (!activeProjectId) return;
     const timer = window.setTimeout(() => {
       void fetchPapersForActiveProject();
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [
-    searchText,
-    sourceFilter,
-    sortBy,
-    projectDetail?.project.id,
-    fetchPapersForActiveProject,
-    projectDetail,
-  ]);
+  }, [activeProjectId, filterKey, fetchPapersForActiveProject]);
 
   const handleTemplateSwitch = async (templateId: string) => {
     if (!projectDetail) return;
@@ -153,7 +163,10 @@ export function WorkspacePage() {
   const handleStartBatch = async (options: BatchAnalysisOptions) => {
     if (!projectDetail) return;
     try {
-      const snap = await api.startBatchAnalysis(projectDetail.project.id, options);
+      const snap = await api.startBatchAnalysis(
+        projectDetail.project.id,
+        options,
+      );
       applyBatchSnapshot(snap);
       pushToast({
         title: "批量分析任务已启动",
@@ -221,7 +234,10 @@ export function WorkspacePage() {
   const handleForceRerunSingle = async (paperId: string) => {
     if (!projectDetail) return;
     try {
-      const snap = await api.rerunSinglePaper(projectDetail.project.id, paperId);
+      const snap = await api.rerunSinglePaper(
+        projectDetail.project.id,
+        paperId,
+      );
       applyBatchSnapshot(snap);
       pushToast({
         title: "已提交单篇强制重跑（不影响其他项目快照）",
@@ -242,11 +258,67 @@ export function WorkspacePage() {
     }
   };
 
-  const handleRemovePaper = async (paperId: string) => {
+  const handleBulkScreening = React.useCallback(
+    async (paperIds: string[], status: ScreeningStatus, note?: string) => {
+      try {
+        await updateScreening(paperIds, status, note);
+        if (paperIds.length > 1) {
+          pushToast({
+            title: `已批量更新 ${paperIds.length} 篇文献初筛状态`,
+            variant: "success",
+          });
+        }
+      } catch (err) {
+        pushToast({
+          title: "更新初筛状态失败",
+          description: extractErrorMessage(err),
+          variant: "error",
+        });
+      }
+    },
+    [pushToast, updateScreening],
+  );
+
+  const handleSavePaperEdits = async (
+    paperId: string,
+    editedJson: Record<string, unknown>,
+  ) => {
     try {
-      await removePapersFromActiveProject([paperId]);
+      await savePaperEdits(paperId, editedJson);
       pushToast({
-        title: "已将文献移出当前项目",
+        title: "人工修订已保存（本项目独立副本）",
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "保存人工修订失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
+  };
+
+  const handleResetPaperEdits = async (paperId: string) => {
+    try {
+      await resetPaperEdits(paperId);
+      pushToast({
+        title: "已还原为 AI 原始提取结果",
+        variant: "default",
+      });
+    } catch (err) {
+      pushToast({
+        title: "还原 AI 原值失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    }
+  };
+
+  const handleRemovePapers = async (paperIds: string[]) => {
+    try {
+      const removed = await removePapersFromActiveProject(paperIds);
+      pushToast({
+        title: `已将 ${removed} 篇文献移出当前项目`,
         variant: "default",
       });
     } catch (err) {
@@ -255,6 +327,35 @@ export function WorkspacePage() {
         description: extractErrorMessage(err),
         variant: "error",
       });
+    }
+  };
+
+  const handleExportProjectBundle = async () => {
+    if (!projectDetail) return;
+    const date = new Date().toISOString().slice(0, 10);
+    const base = `${sanitizeFileName(projectDetail.project.name, "project")}-${date}`;
+    const outputPath = await api.chooseBackupSavePath(base);
+    if (!outputPath) return;
+
+    setExportingBundle(true);
+    try {
+      const res = await api.exportProjectBundle(
+        projectDetail.project.id,
+        outputPath,
+      );
+      pushToast({
+        title: "单项目无密钥分享包导出成功",
+        description: `含 ${res.counts.papers} 篇文献、${res.counts.analysisResults} 条分析与 ${res.counts.journalMetricsCache} 条期刊缓存（零密钥）`,
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: "导出项目分享包失败",
+        description: extractErrorMessage(err),
+        variant: "error",
+      });
+    } finally {
+      setExportingBundle(false);
     }
   };
 
@@ -290,11 +391,6 @@ export function WorkspacePage() {
     const boundTemplate =
       templates.find((tpl) => tpl.id === project.templateId) ?? null;
 
-    const previewMetricKeys =
-      project.selectedMetrics.length > 0
-        ? project.selectedMetrics.slice(0, 4)
-        : ["sciif", "sciUp", "ccf", "xdu"];
-
     return (
       <div className="mx-auto flex h-full max-w-7xl flex-col gap-3.5">
         {/* Project Header Toolbar */}
@@ -313,6 +409,9 @@ export function WorkspacePage() {
                   已分析 {project.analyzedCount}/{project.paperCount}
                 </Badge>
               )}
+              {project.includeCount > 0 && (
+                <Badge variant="default">已纳入 {project.includeCount}</Badge>
+              )}
             </div>
             {project.description && (
               <p className="mt-0.5 text-xs text-[var(--text-muted)]">
@@ -322,7 +421,7 @@ export function WorkspacePage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="w-48">
+            <div className="w-44">
               <Select
                 value={project.templateId ?? ""}
                 onValueChange={(val) => void handleTemplateSwitch(val)}
@@ -347,7 +446,37 @@ export function WorkspacePage() {
               onClick={() => setMetricsDialogOpen(true)}
             >
               <Award className="h-3.5 w-3.5" />
-              期刊指标 ({project.selectedMetrics.length})
+              指标 ({project.selectedMetrics.length})
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={project.paperCount === 0}
+              onClick={() => {
+                setExportInitialScope(undefined);
+                setExportDialogOpen(true);
+              }}
+            >
+              <Download className="h-3.5 w-3.5" />
+              导出文献
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={exportingBundle}
+              onClick={() => void handleExportProjectBundle()}
+              title="导出当前项目及其文献、模板、分析结果与期刊缓存为无密钥 .scholarmind.zip 分享包"
+            >
+              {exportingBundle ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Archive className="h-3.5 w-3.5" />
+              )}
+              导出项目包
             </Button>
 
             <Button
@@ -357,7 +486,7 @@ export function WorkspacePage() {
               onClick={() => setActiveSection("search")}
             >
               <Plus className="h-3.5 w-3.5" />
-              追加检索 / 导入
+              检索 / 导入
             </Button>
 
             {isBatchRunning ? (
@@ -387,7 +516,7 @@ export function WorkspacePage() {
                 onClick={() => setBatchConfirmOpen(true)}
               >
                 <Play className="h-3.5 w-3.5" />
-                开始批量分析
+                批量分析
               </Button>
             )}
           </div>
@@ -406,190 +535,51 @@ export function WorkspacePage() {
         {/* Data Quality Audit Card */}
         <DataQualityPanel audit={quality} />
 
-        {/* Split Literature List + Detail Drawer */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_410px]">
-          <div className="flex min-h-[400px] flex-col overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)]">
-            {/* Search / Filter / Sort Bar */}
-            <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
-              <div className="relative min-w-[200px] flex-1">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                <Input
-                  value={searchText}
-                  onChange={(e) => setSearchText(e.target.value)}
-                  placeholder="搜索标题、作者、期刊、摘要、DOI 或 PMID…"
-                  className="h-8 pl-8 text-xs"
-                />
-              </div>
-
-              <div className="w-36">
-                <Select value={sourceFilter} onValueChange={setSourceFilter}>
-                  <SelectTrigger className="h-8 text-xs">
-                    <SelectValue placeholder="全部来源" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">全部来源</SelectItem>
-                    {sourceKeys.map((src) => (
-                      <SelectItem key={src} value={src}>
-                        {formatSourceTypeLabel(src)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="w-32">
-                <Select
-                  value={sortBy}
-                  onValueChange={(val) => setSortBy(val as PaperSortBy)}
-                >
-                  <SelectTrigger className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="imported_desc">最近导入</SelectItem>
-                    <SelectItem value="year_desc">年份降序</SelectItem>
-                    <SelectItem value="year_asc">年份升序</SelectItem>
-                    <SelectItem value="title_asc">标题 A–Z</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            {/* Papers List */}
-            <div className="flex-1 divide-y divide-[var(--border-subtle)] overflow-y-auto">
-              {papersLoading ? (
-                <div className="flex items-center justify-center py-12 text-xs text-[var(--text-muted)]">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--accent-primary)]" />
-                  正在加载项目文献…
-                </div>
-              ) : papers.length === 0 ? (
-                <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
-                  <FileText className="h-8 w-8 text-[var(--text-muted)]" />
-                  <h3 className="mt-3 text-sm font-semibold">
-                    {project.paperCount === 0
-                      ? "该项目尚未纳入文献"
-                      : "没有符合当前筛选条件的文献"}
-                  </h3>
-                  <p className="mt-1 max-w-md text-xs text-[var(--text-muted)]">
-                    {project.paperCount === 0
-                      ? "前往「检索与导入」通过 PubMed 在线分片下载，或拖入 Web of Science / PubMed / ScienceDirect / RIS / BibTeX 文件。"
-                      : "尝试清空关键词或切换来源过滤器。"}
-                  </p>
-                  {project.paperCount === 0 && (
-                    <Button
-                      size="sm"
-                      className="mt-4"
-                      onClick={() => setActiveSection("search")}
-                    >
-                      前往检索与导入
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
-                </div>
-              ) : (
-                papers.map((paper) => {
-                  const isSelected = paper.paperId === selectedPaperId;
-                  const journal = paper.journalFull ?? paper.journalAbbr;
-                  const paperMetrics = journalMetrics[paper.paperId];
-                  const metricBadges = paperMetrics
-                    ? previewMetricKeys
-                        .map((k) => ({
-                          key: k,
-                          val: paperMetrics.metrics[k],
-                        }))
-                        .filter((x): x is { key: string; val: string } =>
-                          Boolean(x.val),
-                        )
-                    : [];
-
-                  return (
-                    <button
-                      key={paper.paperId}
-                      type="button"
-                      onClick={() => void selectPaper(paper.paperId)}
-                      className={cn(
-                        "w-full px-4 py-3 text-left transition-colors cursor-pointer",
-                        isSelected
-                          ? "bg-[var(--accent-soft)]/60"
-                          : "hover:bg-[var(--bg-hover)]/50",
-                      )}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium leading-snug text-[var(--text-primary)]">
-                            {paper.title}
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)]">
-                            {paper.publicationYear && (
-                              <span className="font-mono-code font-medium text-[var(--text-secondary)]">
-                                {paper.publicationYear}
-                              </span>
-                            )}
-                            {journal && (
-                              <span className="max-w-[240px] truncate">
-                                {journal}
-                              </span>
-                            )}
-                            {paper.authors.length > 0 && (
-                              <span className="max-w-[220px] truncate">
-                                {paper.authors.slice(0, 3).join(", ")}
-                                {paper.authors.length > 3 ? " et al." : ""}
-                              </span>
-                            )}
-                          </div>
-
-                          {metricBadges.length > 0 && (
-                            <div className="mt-1.5 flex flex-wrap gap-1">
-                              {metricBadges.map((mb) => (
-                                <Badge
-                                  key={mb.key}
-                                  variant="secondary"
-                                  className="px-1.5 py-0 text-[10px]"
-                                >
-                                  {getMetricShortLabel(mb.key, metricCatalog)}{" "}
-                                  {mb.val}
-                                </Badge>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex shrink-0 flex-col items-end gap-1">
-                          <div className="flex items-center gap-1">
-                            <Badge variant="outline" className="text-[10px]">
-                              {formatSourceTypeLabel(paper.sourceType)}
-                            </Badge>
-                            {!paper.hasAbstract && (
-                              <Badge variant="warning" className="text-[10px]">
-                                无摘要
-                              </Badge>
-                            )}
-                          </div>
-                          <AnalysisStatusBadge
-                            status={paper.analysisStatus}
-                            reusedFromCache={paper.reusedFromCache}
-                          />
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
+        {/* Virtualized Multi-Dim Review Table + Screening/CoW Edit Detail Drawer */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_420px]">
+          <PaperReviewTable
+            project={project}
+            sourceKeys={sourceKeys}
+            papers={papers}
+            loading={papersLoading}
+            filter={reviewFilter}
+            selectedPaperId={selectedPaperId}
+            selectedPaperIds={selectedPaperIds}
+            metricCatalog={metricCatalog}
+            onFilterChange={setReviewFilter}
+            onResetFilter={resetReviewFilter}
+            onSelectPaper={(pid) => void selectPaper(pid)}
+            onToggleSelect={togglePaperSelection}
+            onSelectAllFiltered={setSelectedPaperIds}
+            onClearSelection={clearPaperSelection}
+            onBulkScreening={(ids, status) =>
+              void handleBulkScreening(ids, status)
+            }
+            onBulkRemove={(ids) => void handleRemovePapers(ids)}
+            onExportSelected={() => {
+              setExportInitialScope("selected");
+              setExportDialogOpen(true);
+            }}
+            onGoToSearch={() => setActiveSection("search")}
+          />
 
           <PaperDetailDrawer
             detail={selectedPaperDetail}
             analysisDetail={selectedPaperAnalysis}
             journalMetrics={
-              selectedPaperId ? journalMetrics[selectedPaperId] ?? null : null
+              selectedPaperId ? (journalMetrics[selectedPaperId] ?? null) : null
             }
             metricCatalog={metricCatalog}
             boundTemplate={boundTemplate}
             loading={paperDetailLoading}
             onClose={() => void selectPaper(null)}
+            onUpdateScreening={(pid, status, note) =>
+              handleBulkScreening([pid], status, note)
+            }
+            onSavePaperEdits={handleSavePaperEdits}
+            onResetPaperEdits={handleResetPaperEdits}
             onForceRerun={(pid) => void handleForceRerunSingle(pid)}
-            onRemoveFromProject={(pid) => void handleRemovePaper(pid)}
+            onRemoveFromProject={(pid) => void handleRemovePapers([pid])}
           />
         </div>
 
@@ -608,6 +598,18 @@ export function WorkspacePage() {
           projectId={project.id}
           onConfirmStart={handleStartBatch}
           onGoToSettings={() => openSettingsTab("slots")}
+        />
+
+        <ExportDialog
+          open={exportDialogOpen}
+          onOpenChange={setExportDialogOpen}
+          project={project}
+          filter={reviewFilter}
+          filteredCount={papers.length}
+          selectedPaperIds={selectedPaperIds}
+          initialScope={exportInitialScope}
+          metricCatalog={metricCatalog}
+          boundTemplate={boundTemplate}
         />
       </div>
     );
@@ -651,7 +653,9 @@ export function WorkspacePage() {
       label: "PubMed & EasyScholar 数据源",
       ready: Boolean(settings.pubmedEmail),
       detail: [
-        settings.pubmedEmail ? `邮箱：${settings.pubmedEmail}` : "未填 PubMed 邮箱",
+        settings.pubmedEmail
+          ? `邮箱：${settings.pubmedEmail}`
+          : "未填 PubMed 邮箱",
         settings.hasNcbiApiKey ? "NCBI Key 已存" : "匿名 3 req/s",
         settings.hasEasyscholarKey ? "EasyScholar 已存" : "EasyScholar 未配",
       ].join(" · "),
@@ -724,7 +728,7 @@ export function WorkspacePage() {
             <div>
               <CardTitle>{t("workspace.readinessTitle")}</CardTitle>
               <CardDescription className="mt-0.5">
-                完成配置后即可检索/导入文献并启动两阶段并发批量 AI 提取与 41 项期刊指标评估。
+                完成配置后即可检索/导入文献、启动两阶段并发批量 AI 提取，并在虚拟化审阅工作台中筛选、人工修订与导出。
               </CardDescription>
             </div>
             <Button
@@ -773,7 +777,7 @@ export function WorkspacePage() {
               开始第一个科研文献项目
             </div>
             <p className="max-w-2xl text-xs leading-relaxed text-[var(--text-muted)]">
-              支持 PubMed 在线分片检索、6 格式本地导入、41 项 EasyScholar 指标缓存、可视化 JSON 模板与带熔断/休眠保护的两阶段并发 AI 提取。
+              支持 PubMed 在线分片检索、6 格式本地导入、41 项 EasyScholar 指标缓存、可视化 JSON 模板、两阶段并发 AI 提取、键盘高速初筛、多格式导出与无密钥整库迁移。
             </p>
           </div>
           <Button size="sm" onClick={() => setActiveSection("search")}>
@@ -784,55 +788,6 @@ export function WorkspacePage() {
       </Card>
     </div>
   );
-}
-
-function AnalysisStatusBadge({
-  status,
-  reusedFromCache,
-}: {
-  status: string | null;
-  reusedFromCache: boolean;
-}) {
-  if (status === "succeeded" && reusedFromCache) {
-    return (
-      <Badge variant="success" className="text-[10px]">
-        <Sparkles className="h-2.5 w-2.5" />
-        缓存复用 · 零耗费
-      </Badge>
-    );
-  }
-  switch (status) {
-    case "succeeded":
-      return (
-        <Badge variant="success" className="text-[10px]">
-          已成功
-        </Badge>
-      );
-    case "failed":
-      return (
-        <Badge variant="danger" className="text-[10px]">
-          失败
-        </Badge>
-      );
-    case "unknown_billed":
-      return (
-        <Badge variant="warning" className="text-[10px]">
-          结果未知 · 可能已计费
-        </Badge>
-      );
-    case "running":
-      return (
-        <Badge variant="default" className="text-[10px]">
-          分析中…
-        </Badge>
-      );
-    default:
-      return (
-        <Badge variant="secondary" className="text-[10px]">
-          待分析
-        </Badge>
-      );
-  }
 }
 
 function MetricCard({

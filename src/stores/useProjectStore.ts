@@ -1,5 +1,9 @@
 import { create } from "zustand";
 
+import {
+  DEFAULT_REVIEW_FILTER,
+  normalizeReviewFilterForIpc,
+} from "@/lib/reviewHelpers";
 import { api } from "@/lib/tauri";
 import type {
   AnalysisDetailDto,
@@ -7,12 +11,14 @@ import type {
   BatchProgressSnapshot,
   CreateProjectInput,
   JournalMetricsDto,
-  PaperSortBy,
   ProjectDetailDto,
   ProjectPaperDetailDto,
-  ProjectPaperItemDto,
+  ProjectPaperFilter,
   ProjectSummaryDto,
   PubMedDownloadProgressEvent,
+  ReviewPaperRowDto,
+  ScreeningStatus,
+  ScreeningUpdateResult,
   UpdateProjectInput,
 } from "@/types/ipc";
 
@@ -21,12 +27,11 @@ interface ProjectStoreState {
   projectsLoading: boolean;
   activeProjectId: string | null;
   projectDetail: ProjectDetailDto | null;
-  papers: ProjectPaperItemDto[];
+  papers: ReviewPaperRowDto[];
   papersLoading: boolean;
 
-  searchText: string;
-  sourceFilter: string;
-  sortBy: PaperSortBy;
+  reviewFilter: ProjectPaperFilter;
+  selectedPaperIds: string[];
 
   selectedPaperId: string | null;
   selectedPaperDetail: ProjectPaperDetailDto | null;
@@ -52,12 +57,25 @@ interface ProjectStoreState {
   ) => Promise<ProjectSummaryDto>;
   deleteProject: (projectId: string) => Promise<void>;
 
-  setSearchText: (text: string) => void;
-  setSourceFilter: (source: string) => void;
-  setSortBy: (sortBy: PaperSortBy) => void;
+  setReviewFilter: (patch: Partial<ProjectPaperFilter>) => void;
+  resetReviewFilter: () => void;
   fetchPapersForActiveProject: () => Promise<void>;
 
+  togglePaperSelection: (paperId: string) => void;
+  setSelectedPaperIds: (paperIds: string[]) => void;
+  clearPaperSelection: () => void;
+
   selectPaper: (paperId: string | null) => Promise<void>;
+  updateScreening: (
+    paperIds: string[],
+    screeningStatus: ScreeningStatus,
+    screeningNote?: string,
+  ) => Promise<ScreeningUpdateResult | null>;
+  savePaperEdits: (
+    paperId: string,
+    editedJson: Record<string, unknown>,
+  ) => Promise<AnalysisDetailDto | null>;
+  resetPaperEdits: (paperId: string) => Promise<AnalysisDetailDto | null>;
   removePapersFromActiveProject: (paperIds: string[]) => Promise<number>;
 
   refreshJournalMetrics: (projectId?: string) => Promise<void>;
@@ -76,9 +94,8 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   papers: [],
   papersLoading: false,
 
-  searchText: "",
-  sourceFilter: "all",
-  sortBy: "imported_desc",
+  reviewFilter: { ...DEFAULT_REVIEW_FILTER },
+  selectedPaperIds: [],
 
   selectedPaperId: null,
   selectedPaperDetail: null,
@@ -98,7 +115,7 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
       const nextActive =
         currentActive && projects.some((p) => p.id === currentActive)
           ? currentActive
-          : projects[0]?.id ?? null;
+          : (projects[0]?.id ?? null);
 
       set({
         projects,
@@ -112,8 +129,10 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
         set({
           projectDetail: null,
           papers: [],
+          selectedPaperIds: [],
           selectedPaperId: null,
           selectedPaperDetail: null,
+          selectedPaperAnalysis: null,
         });
       }
       return projects;
@@ -128,8 +147,9 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
       activeProjectId: projectId,
       selectedPaperId: null,
       selectedPaperDetail: null,
-      searchText: "",
-      sourceFilter: "all",
+      selectedPaperAnalysis: null,
+      selectedPaperIds: [],
+      reviewFilter: { ...DEFAULT_REVIEW_FILTER },
     });
     if (!projectId) {
       set({ projectDetail: null, papers: [] });
@@ -143,20 +163,18 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
     if (!projectId) return;
     set({ papersLoading: true });
     try {
-      const { searchText, sourceFilter, sortBy } = get();
+      const filter = normalizeReviewFilterForIpc(get().reviewFilter);
       const [detail, papers, journalMetrics, batchSnapshot] = await Promise.all([
         api.getProjectDetail(projectId),
-        api.listProjectPapers(projectId, {
-          search: searchText || undefined,
-          sourceType: sourceFilter === "all" ? undefined : sourceFilter,
-          sortBy,
-        }),
+        api.listReviewPapers(projectId, filter),
         api.getProjectJournalMetrics(projectId).catch(() => ({})),
         api.getBatchRuntimeStatus(projectId).catch(() => null),
       ]);
+      const validIds = new Set(papers.map((p) => p.paperId));
       set((s) => ({
         projectDetail: detail,
         papers,
+        selectedPaperIds: s.selectedPaperIds.filter((id) => validIds.has(id)),
         journalMetrics,
         batchSnapshot,
         papersLoading: false,
@@ -178,8 +196,9 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
       activeProjectId: created.id,
       selectedPaperId: null,
       selectedPaperDetail: null,
-      searchText: "",
-      sourceFilter: "all",
+      selectedPaperAnalysis: null,
+      selectedPaperIds: [],
+      reviewFilter: { ...DEFAULT_REVIEW_FILTER },
     });
     await get().refreshActiveProject();
     return created;
@@ -203,6 +222,9 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
       activeProjectId: cloned.id,
       selectedPaperId: null,
       selectedPaperDetail: null,
+      selectedPaperAnalysis: null,
+      selectedPaperIds: [],
+      reviewFilter: { ...DEFAULT_REVIEW_FILTER },
     });
     await get().refreshActiveProject();
     return cloned;
@@ -213,13 +235,15 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
     const projects = await api.listProjects();
     const wasActive = get().activeProjectId === projectId;
     const nextActive = wasActive
-      ? projects[0]?.id ?? null
+      ? (projects[0]?.id ?? null)
       : get().activeProjectId;
     set({
       projects,
       activeProjectId: nextActive,
       selectedPaperId: wasActive ? null : get().selectedPaperId,
       selectedPaperDetail: wasActive ? null : get().selectedPaperDetail,
+      selectedPaperAnalysis: wasActive ? null : get().selectedPaperAnalysis,
+      selectedPaperIds: wasActive ? [] : get().selectedPaperIds,
     });
     if (nextActive) {
       await get().refreshActiveProject();
@@ -228,27 +252,51 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
     }
   },
 
-  setSearchText: (searchText) => set({ searchText }),
-  setSourceFilter: (sourceFilter) => set({ sourceFilter }),
-  setSortBy: (sortBy) => set({ sortBy }),
+  setReviewFilter: (patch) =>
+    set((s) => ({
+      reviewFilter: {
+        ...s.reviewFilter,
+        ...patch,
+      },
+    })),
+
+  resetReviewFilter: () =>
+    set({
+      reviewFilter: { ...DEFAULT_REVIEW_FILTER },
+    }),
 
   fetchPapersForActiveProject: async () => {
     const projectId = get().activeProjectId;
     if (!projectId) return;
     set({ papersLoading: true });
     try {
-      const { searchText, sourceFilter, sortBy } = get();
-      const papers = await api.listProjectPapers(projectId, {
-        search: searchText || undefined,
-        sourceType: sourceFilter === "all" ? undefined : sourceFilter,
-        sortBy,
-      });
-      set({ papers, papersLoading: false });
+      const filter = normalizeReviewFilterForIpc(get().reviewFilter);
+      const papers = await api.listReviewPapers(projectId, filter);
+      const validIds = new Set(papers.map((p) => p.paperId));
+      set((s) => ({
+        papers,
+        selectedPaperIds: s.selectedPaperIds.filter((id) => validIds.has(id)),
+        papersLoading: false,
+      }));
     } catch (err) {
       set({ papersLoading: false });
       throw err;
     }
   },
+
+  togglePaperSelection: (paperId) =>
+    set((s) => {
+      const exists = s.selectedPaperIds.includes(paperId);
+      return {
+        selectedPaperIds: exists
+          ? s.selectedPaperIds.filter((id) => id !== paperId)
+          : [...s.selectedPaperIds, paperId],
+      };
+    }),
+
+  setSelectedPaperIds: (selectedPaperIds) => set({ selectedPaperIds }),
+
+  clearPaperSelection: () => set({ selectedPaperIds: [] }),
 
   selectPaper: async (paperId) => {
     const projectId = get().activeProjectId;
@@ -275,6 +323,155 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
       set({ paperDetailLoading: false });
       throw err;
     }
+  },
+
+  updateScreening: async (paperIds, screeningStatus, screeningNote) => {
+    const projectId = get().activeProjectId;
+    if (!projectId || paperIds.length === 0) return null;
+
+    const result = await api.updatePaperScreening({
+      projectId,
+      paperIds,
+      screeningStatus,
+      screeningNote,
+    });
+
+    const idSet = new Set(paperIds);
+    const hasActiveScreeningFilter =
+      (get().reviewFilter.screeningStatuses?.length ?? 0) > 0;
+
+    set((s) => {
+      const updatedProject = s.projectDetail
+        ? {
+            ...s.projectDetail,
+            project: {
+              ...s.projectDetail.project,
+              includeCount: result.includeCount,
+              excludeCount: result.excludeCount,
+              maybeCount: result.maybeCount,
+              unreviewedCount: result.unreviewedCount,
+            },
+          }
+        : null;
+
+      return {
+        projectDetail: updatedProject,
+        projects: s.projects.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                includeCount: result.includeCount,
+                excludeCount: result.excludeCount,
+                maybeCount: result.maybeCount,
+                unreviewedCount: result.unreviewedCount,
+              }
+            : p,
+        ),
+        papers: s.papers.map((row) =>
+          idSet.has(row.paperId)
+            ? {
+                ...row,
+                screeningStatus,
+                screeningNote:
+                  screeningNote !== undefined ? screeningNote : row.screeningNote,
+              }
+            : row,
+        ),
+        selectedPaperDetail:
+          s.selectedPaperDetail && idSet.has(s.selectedPaperDetail.paperId)
+            ? {
+                ...s.selectedPaperDetail,
+                screeningStatus,
+                screeningNote:
+                  screeningNote !== undefined
+                    ? screeningNote
+                    : s.selectedPaperDetail.screeningNote,
+              }
+            : s.selectedPaperDetail,
+      };
+    });
+
+    if (hasActiveScreeningFilter) {
+      await get().fetchPapersForActiveProject();
+    }
+
+    return result;
+  },
+
+  savePaperEdits: async (paperId, editedJson) => {
+    const projectId = get().activeProjectId;
+    if (!projectId) return null;
+    const saved = await api.savePaperAnalysisEdits(
+      projectId,
+      paperId,
+      editedJson,
+    );
+
+    const nextEffective: Record<string, string> = {};
+    const mergedObj = {
+      ...(saved.structuredJson ?? {}),
+      ...(saved.editedJson ?? {}),
+    };
+    for (const [k, v] of Object.entries(mergedObj)) {
+      if (v === null || v === undefined) continue;
+      nextEffective[k] = Array.isArray(v) ? v.join("；") : String(v);
+    }
+
+    set((s) => ({
+      selectedPaperAnalysis:
+        s.selectedPaperId === paperId ? saved : s.selectedPaperAnalysis,
+      selectedPaperDetail:
+        s.selectedPaperDetail && s.selectedPaperDetail.paperId === paperId
+          ? {
+              ...s.selectedPaperDetail,
+              reusedFromCache: false,
+            }
+          : s.selectedPaperDetail,
+      papers: s.papers.map((row) =>
+        row.paperId === paperId
+          ? {
+              ...row,
+              reusedFromCache: false,
+              activeAnalysisId: saved.id,
+              analysisStatus: "succeeded",
+              isEdited: true,
+              effectiveFields: nextEffective,
+            }
+          : row,
+      ),
+    }));
+
+    return saved;
+  },
+
+  resetPaperEdits: async (paperId) => {
+    const projectId = get().activeProjectId;
+    if (!projectId) return null;
+    const restored = await api.resetPaperAnalysisEdits(projectId, paperId);
+
+    const nextEffective: Record<string, string> = {};
+    if (restored?.structuredJson) {
+      for (const [k, v] of Object.entries(restored.structuredJson)) {
+        if (v === null || v === undefined) continue;
+        nextEffective[k] = Array.isArray(v) ? v.join("；") : String(v);
+      }
+    }
+
+    set((s) => ({
+      selectedPaperAnalysis:
+        s.selectedPaperId === paperId ? restored : s.selectedPaperAnalysis,
+      papers: s.papers.map((row) =>
+        row.paperId === paperId
+          ? {
+              ...row,
+              isEdited: false,
+              effectiveFields: nextEffective,
+            }
+          : row,
+      ),
+    }));
+
+    return restored;
   },
 
   refreshJournalMetrics: async (projectId) => {
@@ -341,8 +538,17 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
     const removed = await api.removeProjectPapers(projectId, paperIds);
     const selected = get().selectedPaperId;
     if (selected && paperIds.includes(selected)) {
-      set({ selectedPaperId: null, selectedPaperDetail: null });
+      set({
+        selectedPaperId: null,
+        selectedPaperDetail: null,
+        selectedPaperAnalysis: null,
+      });
     }
+    set((s) => ({
+      selectedPaperIds: s.selectedPaperIds.filter(
+        (id) => !paperIds.includes(id),
+      ),
+    }));
     await get().refreshActiveProject();
     return removed;
   },

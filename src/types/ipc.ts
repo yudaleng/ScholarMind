@@ -576,3 +576,136 @@ export interface AnalysisDetailDto {
   errorMessage: string | null;
   updatedAt: number;
 }
+
+// ── M4: Screening, CoW Edits, Multi-Dim Review, Export & Backup Types ─────
+
+export type ScreeningStatus = "unreviewed" | "include" | "exclude" | "maybe";
+
+export interface UpdateScreeningInput {
+  projectId: string;
+  paperIds: string[];
+  screeningStatus: ScreeningStatus;
+  screeningNote?: string;
+}
+
+export interface ScreeningUpdateResult {
+  updatedCount: number;
+  includeCount: number;
+  excludeCount: number;
+  maybeCount: number;
+  unreviewedCount: number;
+}
+
+export interface MetricFilterCriterion {
+  key: string;
+  query: string;
+}
+
+export type ReviewSortBy =
+  | "imported_at"
+  | "year"
+  | "title"
+  | "impact_factor"
+  | "screening_status"
+  | "analysis_status";
+
+export type SortDirection = "asc" | "desc";
+
+export interface ProjectPaperFilter {
+  keyword?: string;
+  sourceTypes?: string[];
+  screeningStatuses?: ScreeningStatus[];
+  analysisStatuses?: string[];
+  yearMin?: number | null;
+  yearMax?: number | null;
+  minImpactFactor?: number | null;
+  metricFilters?: MetricFilterCriterion[];
+  sortBy?: ReviewSortBy;
+  sortDir?: SortDirection;
+}
+
+export interface ReviewPaperRowDto {
+  paperId: string;
+  projectPaperId: string;
+  title: string;
+  authors: string[];
+  journalFull: string | null;
+  journalAbbr: string | null;
+  publicationYear: number | null;
+  doi: string | null;
+  pmid: string | null;
+  hasAbstract: boolean;
+  sourceType: string;
+  sourceFile: string | null;
+  screeningStatus: ScreeningStatus | string;
+  screeningNote: string | null;
+  reusedFromCache: boolean;
+  activeAnalysisId: string | null;
+  analysisStatus: string;
+  isEdited: boolean;
+  impactFactor: number | null;
+  selectedMetricsValues: Record<string, string>;
+  effectiveFields: Record<string, string>;
+  createdAt: number;
+}
+
+export type ExportFormat = "xlsx" | "csv" | "ris" | "bibtex";
+export type ExportScope = "all" | "filtered" | "selected";
+
+export interface ExportProjectPapersRequest {
+  projectId: string;
+  format: ExportFormat;
+  scope: ExportScope;
+  filter?: ProjectPaperFilter;
+  selectedPaperIds?: string[];
+  columns?: string[];
+  outputPath: string;
+}
+
+export interface ExportResultDto {
+  outputPath: string;
+  exportedCount: number;
+  continuationRows: number;
+  format: ExportFormat | string;
+}
+
+export interface BackupEntityCounts {
+  papers: number;
+  projects: number;
+  projectPapers: number;
+  templates: number;
+  analysisResults: number;
+  journalMetricsCache: number;
+  providers: number;
+  appSettings: number;
+}
+
+export interface BackupArchivePreview {
+  archivePath: string;
+  formatVersion: number;
+  appVersion: string;
+  exportedAt: string;
+  bundleType: "full_library" | "single_project" | string;
+  containsSecrets: boolean;
+  projectName: string | null;
+  checksumVerified: boolean;
+  counts: BackupEntityCounts;
+}
+
+export interface BackupExportResult {
+  outputPath: string;
+  bundleType: string;
+  containsSecrets: boolean;
+  counts: BackupEntityCounts;
+}
+
+export interface BackupImportResult {
+  bundleType: string;
+  importedPapers: number;
+  mergedPapers: number;
+  importedProjects: number;
+  importedTemplates: number;
+  importedAnalysisResults: number;
+  importedProjectPapers: number;
+  importedJournalMetrics: number;
+}
