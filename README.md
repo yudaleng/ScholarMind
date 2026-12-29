@@ -1,159 +1,130 @@
-# ScholarMind Desktop v1.0.0
+# ScholarMind Desktop v1.0.1
 
-**ScholarMind Desktop** 是一款面向科研人员与课题组的**本地优先（Local-first）跨平台桌面文献工作台**，基于 **Tauri 2 + Rust + React 19 + TypeScript + SQLite** 构建。它将 PubMed 在线检索、6 格式本地题录导入、三层去重智能合并、EasyScholar 41 项期刊指标评估、自定义多字段 JSON 模板、两阶段并发 AI 批量提取、虚拟化高速初筛审阅、多格式按需导出与零密钥整库迁移整合在一个轻量原生桌面应用中。
+**ScholarMind Desktop** 是一款面向科研人员与课题组的**本地优先（Local-first）桌面文献工作台**，专为 **macOS** 与 **Windows** 打造，基于 **Tauri 2 + Rust + React 19 + TypeScript + SQLite** 构建。
 
-> 课题组成员上手请直接查阅中文使用手册：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+它将 **PubMed 在线检索（AI 生成布尔检索式）**、**6 格式本地题录导入**、**三层去重智能合并**、**EasyScholar 41 项期刊指标评估**、**自定义 JSON 模板与中英同步翻译**、**两阶段并发 AI 批量提取**、**全宽自定义列学术表与双栏翻篇精读弹窗**、**多格式导出** 与 **零密钥 `.scholarmind.zip` 项目分享** 收拢在同一套连贯顺手的原生桌面工作流中。
+
+- 官方仓库与下载：<https://github.com/yudaleng/ScholarMind>
+- 最新安装包发布页：<https://github.com/yudaleng/ScholarMind/releases>
+- 课题组中文使用手册：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 
 ---
 
 ## 核心特性
 
-- **零明文安全密钥架构（BYOK）**：
-  - 优先使用系统原生钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service），不可用时自动降级为 `Argon2id + AES-256-GCM` 加密本地保险箱（`secrets.vault.enc`，权限 `0600`）。
-  - 任何 AI API Key、NCBI Key、EasyScholar Key **绝不写入 SQLite 数据库、日志或 `.scholarmind.zip` 备份包**。
-- **多接入商 & 双模型槽位**：
-  - 内置硅基流动（含免费模型置顶与参考定价）、DeepSeek、OpenAI、OpenRouter、阿里云百炼、智谱 AI、Moonshot Kimi、本地 Ollama 与任意 OpenAI 兼容端点。
-  - 「检索式生成模型」与「批量文献分析模型」双槽位独立选配，并内置 19+ 推理/Thinking 模型家族保护（默认自动注入 `enable_thinking: false` 避免冗余思考消耗）。
-- **多源文献采集与三层去重**：
-  - PubMed 在线检索（AI 生成 Boolean 检索式、POST `esearch` 规避长检索式 414、可随时取消的 80 篇/批 `efetch` 分片下载、全局 NCBI 限速器）。
-  - 6 格式本地文献解析：Web of Science (`.xls`/`.xlsx`)、PubMed MEDLINE (`.nbib`/`.txt`)、PubMed Readable Text (`.txt`)、ScienceDirect (`.txt`，兼容 Windows CRLF 且不因缺关键词/卷号丢文献)、RIS (`.ris`)、BibTeX (`.bib`)。
-  - L1 精确 PMID/DOI → L2 归一化标题 → L3 Token Jaccard 语义模糊去重与字段择优合并，并自动预绑定跨项目同模板分析缓存。
-- **自定义 JSON 模板中心 & EasyScholar 41 项期刊指标**：
-  - 内置 3 套科研模板（通用精读 / 临床 PICO / 综述初筛），支持可视化编辑、版本冻结（不破坏既有缓存键）与课题组 `.json` 导入导出分享。
-  - 完整覆盖 EasyScholar **41 项期刊指标**（国际标准 13 项 + 中国标准 7 项 + 国内核心 2 项 + 19 所高校认定含西电 `xdu` 等），500ms 节流去重查询 + 1 年本地缓存。
-- **工业级两阶段并发批量引擎**：
-  - 开跑前 Token 与费用防呆估算；阶段一（期刊指标）与阶段二（并发 AI 提取）解耦。
-  - `429` + `Retry-After` / `5xx` 指数退避重试（最多 3 次）；`401` / 余额不足（`30001`）立即熔断整队暂停；超时与崩溃在途请求标为 `unknown_billed` 防重复扣费；关窗拦截 + 合盖/休眠看门狗自动安全暂停与一键断点续跑。
-- **虚拟化审阅工作台、多格式导出与无密钥迁移**：
-  - `@tanstack/react-table` + `@tanstack/react-virtual` 流畅承载 1,000+ 篇文献，支持多维过滤、键盘高速初筛（`j/k`/`↑/↓` + `1/2/3/0`）与逐字段人工修订（Copy-on-Write 跨项目隔离保护）。
-  - 按「整项目 / 当前筛选 / 当前勾选」导出 Excel（标题 DOI 蓝色超链接 + $O(N)$ 线性超 32,767 字符「续表」）、CSV（UTF-8 with BOM）、RIS、BibTeX。
-  - 整库与单项目 `.scholarmind.zip` 便携无密钥备份与 SHA-256 校验合并导入。
-- **轻量应用内更新提醒**：
-  - 支持可选配置 GitHub Releases API 或静态 `latest.json`，自动过滤 draft/prerelease、按 OS 与 CPU 架构匹配安装包；未配置时完全离线不报错。
+### 1. 连贯高效的一站式科研工作台（v1.0.1 全新交互）
+- **首页工作台 Dashboard**：启动即览全局科研库核心统计（累计去重文献数、已缓存期刊数、复用省下分析次数）、正在运行的 PubMed 下载与待续跑 AI 批跑任务，以及最近活跃项目卡片；未配置 AI 时仅显示一行紧凑提醒条，配齐即自动隐藏。
+- **项目内 4 步流程条**：在单个项目内以 **`1. 文献采集 → 2. 分析配置与进度 → 3. 论文表格 → 4. 导出与分享`** 闭环推进，顶栏集成折叠式 `完整度 XX%` 数据体检胶囊，将 **80%+ 垂直视口与 100% 宽度** 留给科研阅读。
+- **全宽自定义列学术表 + 居中双栏精读弹窗**：
+  - 默认横向直览论文标题、中文译文、期刊与 IF/分区徽章、发表年份与当前模板前 2 项 AI 提取结论；支持 **舒适双行 / 紧凑单行** 密度切换与自由开关任意模板/指标列（自动记忆）。
+  - 点击任意文献打开 `88vw × 86vh` 居中左右双栏详情大弹窗：左栏题录、期刊指标与双语摘要对照阅读；右栏按模板字段展示 AI 结论、支持 Copy-on-Write 行内人工修订与一键还原、个人备注自动保存，顶栏支持 `← / →`、`↑ / ↓`、`j / k` 丝滑上下翻篇。
+  - **文献初筛模式默认关闭**（按需一键开启），不强迫打标；开启后自动解锁纳入/排除/待定计数条、`1/2/3/0` 快捷键与可选「打标后自动翻下一篇」。
+- **侧边栏双模型快切 & 全窗口拖放导入**：随时通过左下角芯片弹出切换检索式模型与批量分析模型，且可在应用任意页面直接拖入文献导出文件或导入/导出 `.scholarmind.zip` 项目包。
+
+### 2. 多源文献采集与三层去重
+- **PubMed 在线检索**：AI 将自然语言主题转为标准 PubMed 布尔检索式（完整保留引号短语与字段标签），POST `esearch` 规避长查询 URL 限制，80 篇/批可取消分片下载，全局持久化下载进度条切页不丢失；支持 `WebEnv` 过期自动刷新兜底。
+- **6 格式本地文献解析**：Web of Science (`.xls`/`.xlsx`/`.txt`)、PubMed MEDLINE (`.nbib`/`.txt`)、PubMed 可读文本 (`.txt`)、ScienceDirect (`.txt`)、RIS (`.ris`，支持多段 `AB`/`N2` 拼接)、BibTeX (`.bib`)，支持 UTF-8 / UTF-16 LE·BE / GB18030 自动编码识别。
+- **三层去重 & 零耗费跨项目缓存复用**：L1 精确 PMID/DOI → L2 归一化标题 → L3 语义 Jaccard 模糊去重与字段择优合并；跨项目复用同模板 AI 原值且严格隔离各项目人工修订。
+
+### 3. 零明文 BYOK 多接入商与工业级批量引擎
+- **零明文安全密钥架构**：优先调用系统原生钥匙串（macOS Keychain / Windows Credential Manager），不可用时降级为 `Argon2id + AES-256-GCM` 加密本地保险箱；任何 API Key / NCBI Key / EasyScholar Key **绝不写入 SQLite、日志或 `.scholarmind.zip`**。
+- **多供应商双槽位**：内置硅基流动（免费模型置顶与定价参考）、DeepSeek、OpenAI、OpenRouter、阿里云百炼、智谱 AI、Moonshot Kimi、本地 Ollama 与任意 OpenAI 兼容接口；支持 19+ 推理模型 `enable_thinking: false` 保护与同步中英标题/摘要联合翻译。
+- **EasyScholar 41 项期刊指标**：覆盖国际标准、中科院/JCR 分区、CCF 与 19 所高校认定（含西电 `xdu` 等），内置期刊全称 → 去括号地区后缀 → 期刊缩写多级回退匹配与 1 年本地缓存。
+- **安全并发与防误扣费**：阶段一（期刊指标逐期刊推送进度）与阶段二（AI 并发提取）支持即时取消与安全暂停；`429`/`5xx` 指数退避重试，`401`/`402` 余额不足立即熔断；超时与异常在途标为 `unknown_billed` 防重复计费；重跑失败自动保留既有成功结果与人工修订；按币种分项统计费用（如 `CNY` / `USD` 独立核算）。
+
+### 4. 多格式导出、无密钥迁移与内置 GitHub 更新
+- 按「整项目 / 当前筛选 / 当前勾选」导出 **Excel (`.xlsx`)**（含 DOI 蓝色超链接与超长文本线性续表）、**CSV**（UTF-8 BOM + 安全公式中和）、**RIS**、**BibTeX**，自动记住导出格式与自定义列偏好。
+- 支持整库及单项目 `.scholarmind.zip` 无密钥备份（SHA-256 校验 + 事务内幂等合并）。
+- 内置对接 `yudaleng/ScholarMind` 的轻量版本提醒（优先读取静态 `latest.json` 并自动回退 GitHub Releases API，按平台匹配 macOS `.dmg` 与 Windows `.exe`）。
 
 ---
 
-## 技术架构
+## 安装与下载（macOS & Windows）
 
-| 层级 | 技术栈 |
-| --- | --- |
-| 桌面宿主与并发运行时 | Tauri 2 (`src-tauri/`), Rust 2024 Edition, Tokio |
-| 本地持久化 | SQLite (`rusqlite` bundled, WAL + Foreign Keys + 版本化迁移, 全表 UUIDv7) |
-| 安全密钥存储 | `keyring` v3 (`apple-native` / `windows-native` / `sync-secret-service`) + `argon2` & `aes-gcm` 本地保险箱 |
-| 文档与导出处理 | `calamine`, `roxmltree`, `rust_xlsxwriter`, `zip`, `sha2` |
-| 前端界面 | React 19, TypeScript (`strict`), Vite 6, Tailwind CSS v4, Radix Primitives |
-| 状态与表格虚拟化 | Zustand, `react-i18next`, `@tanstack/react-table` v9, `@tanstack/react-virtual` |
+前往 [GitHub Releases](https://github.com/yudaleng/ScholarMind/releases) 下载对应平台安装包：
 
----
+| 平台 | 架构 | 安装包文件 |
+| --- | --- | --- |
+| **macOS 12.0+** | Apple Silicon (M1–M4) | `ScholarMind_<version>_aarch64.dmg` |
+| **macOS 12.0+** | Intel (x64) | `ScholarMind_<version>_x64.dmg` |
+| **Windows 10 / 11** | x64 | `ScholarMind_<version>_x64-setup.exe` |
 
-## 本机开发与运行
+### macOS 首次打开指引
 
-### 环境要求
-
-- **Node.js** >= 20（推荐 22 LTS）与 npm
-- **Rust** >= 1.85（含 `cargo` 与 `clippy`）
-- 平台桌面编译依赖：
-  - **macOS**：Xcode Command Line Tools (`xcode-select --install`)
-  - **Windows**：Visual Studio Build Tools（Desktop development with C++）+ Microsoft Edge WebView2 Runtime
-  - **Linux (Debian/Ubuntu)**：`libwebkit2gtk-4.1-dev`、`libsecret-1-dev`、`libgtk-3-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`patchelf`
-
-### 常用开发命令
-
-```bash
-# 1. 安装前端依赖
-npm install
-
-# 2. 启动 Tauri 桌面开发模式（热重载）
-npm run tauri dev
-
-# 3. 前端类型检查、代码规范、单元测试与生产构建
-npm run typecheck
-npm run lint
-npm run test
-npm run build
-
-# 4. Rust 静态检查（零警告）与后端单元测试
-cd src-tauri
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
-
----
-
-## 三端生产打包指南
-
-所有打包产物均输出在 `src-tauri/target/release/bundle/` 下（已在 `.gitignore` 中忽略，严禁提交到仓库）。
-
-### macOS (Apple Silicon / Intel)
-
-```bash
-# 构建 .app 与 .dmg 安装包
-npm run tauri build
-
-# 若在无桌面 Finder 交互权限的终端/SSH 环境中 DMG 脚本报错，可单独构建 .app：
-npm run tauri build -- --bundles app
-```
-
-- 目标产物：`src-tauri/target/release/bundle/macos/ScholarMind.app` 与 `src-tauri/target/release/bundle/dmg/ScholarMind_1.0.0_*.dmg`
-- 最低支持系统：`macOS 12.0+`
-- 如需为未配置 Apple 商业证书的 `.app` 生成通过 `codesign --verify --deep --strict` 校验的整包 ad-hoc 签名：
-
-```bash
-codesign --force --deep --sign - src-tauri/target/release/bundle/macos/ScholarMind.app
-codesign --verify --deep --strict --verbose=4 src-tauri/target/release/bundle/macos/ScholarMind.app
-```
-
-#### macOS 未签名安装包首次打开指引
-
-由于开源/课题组内部分发版本未购买 Apple Developer 商业公证签名，首次从网络下载并拖入「应用程序」后，macOS 可能会提示“已损坏，无法打开”或“无法验证开发者”。请在「终端 (Terminal)」中执行以下任意一步去除下载隔离属性（Quarantine）：
+由于开源/课题组内部分发版本采用 ad-hoc 整包签名（未经 Apple 商业公证），首次从网络下载并将 `ScholarMind.app` 拖入「应用程序」后，macOS 可能会提示“已损坏，无法打开”或“无法验证开发者”。请在「终端 (Terminal)」执行以下命令去除下载隔离属性（Quarantine）：
 
 ```bash
 xattr -cr /Applications/ScholarMind.app
 ```
 
-执行完毕后双击即可正常打开；也可在「系统设置 → 隐私与安全性」底部点击「仍要打开」。
+执行后双击即可正常启动（如弹出钥匙串授权提示，请点击「始终允许」以安全保管 API Key）。
 
-### Windows (x64)
+### Windows 环境说明
 
-```powershell
-# 构建 NSIS (.exe) 与 MSI (.msi) 安装包
-npm run tauri build
-```
-
-- 已在 `src-tauri/tauri.conf.json` 中配置 `"webviewInstallMode": { "type": "downloadBootstrapper" }`，既保持安装包轻量（十余 MB，不捆绑 ~150MB 固定版 WebView2），又能在缺少 WebView2 Runtime 的 Windows 10 电脑上自动引导下载安装。
-- **WebView2 运行时说明**：Windows 11 及绝大多数已更新的 Windows 10 电脑默认自带 Microsoft Edge WebView2 Runtime。若在精简版/离线 Windows 10 电脑上启动提示缺少 WebView2，请从微软官方下载并安装 **Evergreen Standalone Installer (x64)**：
-  <https://developer.microsoft.com/en-us/microsoft-edge/webview2/>
-
-### Linux (Debian/Ubuntu `.deb` & `AppImage`)
-
-```bash
-# 构建 .deb 与 .AppImage
-npm run tauri build
-```
-
-- `.deb` 已声明运行时依赖：`libwebkit2gtk-4.1-0`、`libsecret-1-0`、`libgtk-3-0`。
-- 若无桌面 Secret Service（如极简窗口管理器或无头会话），应用会自动降级启用 `AES-256-GCM` 加密本地保险箱并在「设置 → 安全与诊断」中提示。
+- 直接双击 `ScholarMind_<version>_x64-setup.exe` 即可完成当前用户安装，无需管理员权限。
+- 安装包配置了 `downloadBootstrapper`，Windows 11 与绝大多数 Windows 10 系统开箱即用；如在精简版/离线 Windows 10 上提示缺少 WebView2，请安装微软官方 **Evergreen Standalone Installer (x64)**：<https://developer.microsoft.com/en-us/microsoft-edge/webview2/>。
 
 ---
 
-## 可选：配置应用内更新源
+## 技术栈
 
-在应用内打开 **设置 → 关于与更新**，填入以下任一格式地址即可启用后台 24h 静默版本检查与侧边栏新版本角标提醒（留空则保持完全离线）：
+| 层级 | 技术选型 |
+| --- | --- |
+| 桌面宿主与并发后端 | Tauri 2 (`src-tauri/`), Rust 2024 Edition, Tokio |
+| 本地持久化 | SQLite (`rusqlite` bundled, WAL + Foreign Keys + 版本迁移, 全表 UUIDv7) |
+| 安全密钥存储 | `keyring` v3 (`apple-native` / `windows-native`) + `argon2` & `aes-gcm` 本地保险箱 |
+| 文档解析与导出 | `calamine`, `roxmltree`, `rust_xlsxwriter`, `zip`, `sha2` |
+| 前端界面 | React 19, TypeScript (`strict`), Vite 6, Tailwind CSS v4, Radix Primitives |
+| 状态与虚拟表格 | Zustand, `react-i18next`, `@tanstack/react-table` v9, `@tanstack/react-virtual` |
 
-1. **GitHub Releases API**：`https://api.github.com/repos/<owner>/<repo>/releases/latest`
-2. **自定义静态 `latest.json`**：
+---
 
-```json
-{
-  "version": "1.1.0",
-  "name": "ScholarMind v1.1.0",
-  "notes": "- 修复与新特性说明",
-  "pub_date": "2026-06-01T12:00:00Z",
-  "url": "https://example.org/releases/v1.1.0",
-  "platforms": {
-    "darwin-aarch64": { "url": "https://example.org/dl/ScholarMind_1.1.0_aarch64.dmg" },
-    "windows-x86_64": { "url": "https://example.org/dl/ScholarMind_1.1.0_x64-setup.exe" },
-    "linux-x86_64": { "url": "https://example.org/dl/ScholarMind_1.1.0_amd64.AppImage" }
-  }
-}
+## 本地开发与构建
+
+### 环境要求
+
+- **Node.js** >= 20（推荐 22 LTS）与 `npm`
+- **Rust** >= 1.85（含 `cargo` 与 `clippy`）
+- **macOS**：Xcode Command Line Tools (`xcode-select --install`)
+- **Windows**：Visual Studio Build Tools（Desktop development with C++）+ Microsoft Edge WebView2 Runtime
+
+### 开发与门禁命令
+
+```bash
+# 安装依赖
+npm install
+
+# 启动 Tauri 桌面热重载开发模式
+npm run tauri dev
+
+# 前端全量门禁
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+
+# Rust 全量门禁（0 警告）
+cd src-tauri
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
+
+### 双端本地打包
+
+```bash
+# macOS：构建 .app 并整包 ad-hoc 签名
+npm run tauri build -- --bundles app
+codesign --force --deep --sign - src-tauri/target/release/bundle/macos/ScholarMind.app
+codesign --verify --deep --strict --verbose=4 src-tauri/target/release/bundle/macos/ScholarMind.app
+
+# Windows (PowerShell)：构建 NSIS (.exe) 安装包
+npm run tauri build -- --bundles nsis
+```
+
+### GitHub Actions 自动发版（`v*` 标签）
+
+仓库内置 [.github/workflows/release.yml](.github/workflows/release.yml) 双端自动发布工作流，推送符合 `vX.Y.Z` 格式的标签（且与 `src-tauri/tauri.conf.json` 版本号一致）或手动触发 `workflow_dispatch` 即可自动完成：
+
+1. 在 `macos-latest` 并行构建 **Apple Silicon (`aarch64`)** 与 **Intel (`x64`)** `.app`、执行 `codesign --force --deep --sign -` 签名与严格校验，并封装 `.dmg`；
+2. 在 `windows-latest` 构建 **Windows x64 NSIS (`.exe`)** 安装包；
+3. 自动生成 `SHA256SUMS.txt` 与精确匹配应用内更新引擎格式的 `latest.json`，并统一发布至 [GitHub Releases](https://github.com/yudaleng/ScholarMind/releases)。

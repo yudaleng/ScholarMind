@@ -1,0 +1,310 @@
+name: Release ScholarMind Desktop (macOS & Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.1). Leave empty to use v<version> from tauri.conf.json"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate tag & version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONF_VERSION="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            INPUT_TAG="${{ inputs.tag }}"
+            if [[ -n "$INPUT_TAG" ]]; then
+              TAG="$INPUT_TAG"
+            else
+              TAG="v${CONF_VERSION}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Release tag '$TAG' must match vX.Y.Z (stable SemVer)." >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          if [[ "$VERSION" != "$CONF_VERSION" ]]; then
+            echo "Error: Tag version ($VERSION) does not match src-tauri/tauri.conf.json ($CONF_VERSION)." >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG}, version=${VERSION}"
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch_label }})
+    needs: prepare
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_label: Apple Silicon
+            dmg_suffix: aarch64
+          - target: x86_64-apple-darwin
+            arch_label: Intel x64
+            dmg_suffix: x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri macOS .app bundle
+        run: npm run tauri build -- --target ${{ matrix.target }} --bundles app
+
+      - name: Ad-hoc sign .app and package DMG
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          DMG_SUFFIX: ${{ matrix.dmg_suffix }}
+        run: |
+          set -euo pipefail
+          APP_PATH="src-tauri/target/${TARGET}/release/bundle/macos/ScholarMind.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "Error: Expected .app bundle not found at $APP_PATH" >&2
+            exit 1
+          fi
+
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=4 "$APP_PATH"
+
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          cp -R "$APP_PATH" "$STAGE_DIR/ScholarMind.app"
+          ln -s /Applications "$STAGE_DIR/Applications"
+
+          OUT_DIR="dist-release"
+          mkdir -p "$OUT_DIR"
+          DMG_PATH="${OUT_DIR}/ScholarMind_${VERSION}_${DMG_SUFFIX}.dmg"
+          hdiutil create \
+            -volname "ScholarMind" \
+            -srcfolder "$STAGE_DIR" \
+            -ov \
+            -format UDZO \
+            "$DMG_PATH"
+
+          ls -lh "$DMG_PATH"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.dmg_suffix }}
+          path: dist-release/ScholarMind_${{ needs.prepare.outputs.version }}_${{ matrix.dmg_suffix }}.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64 NSIS)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Windows NSIS installer
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Normalize Windows installer artifact name
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $installer = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "Expected NSIS installer not found in $nsisDir"
+          }
+          New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
+          $dest = "dist-release/ScholarMind_${env:VERSION}_x64-setup.exe"
+          Copy-Item -Path $installer.FullName -Destination $dest -Force
+          Get-Item $dest | Format-List Name, Length
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist-release/ScholarMind_${{ needs.prepare.outputs.version }}_x64-setup.exe
+          if-no-files-found: error
+
+  publish:
+    name: Generate latest.json & Publish GitHub Release
+    needs:
+      - prepare
+      - build-macos
+      - build-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and latest.json
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+
+          MAC_ARM64="ScholarMind_${VERSION}_aarch64.dmg"
+          MAC_X64="ScholarMind_${VERSION}_x64.dmg"
+          WIN_X64="ScholarMind_${VERSION}_x64-setup.exe"
+
+          for f in "$MAC_ARM64" "$MAC_X64" "$WIN_X64"; do
+            if [[ ! -f "$f" ]]; then
+              echo "Error: Missing expected release asset: $f" >&2
+              ls -la
+              exit 1
+            fi
+          done
+
+          sha256sum "$MAC_ARM64" "$MAC_X64" "$WIN_X64" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+          base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+          release_page = f"https://github.com/{repo}/releases/tag/{tag}"
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          mac_arm64 = f"ScholarMind_{version}_aarch64.dmg"
+          mac_x64 = f"ScholarMind_{version}_x64.dmg"
+          win_x64 = f"ScholarMind_{version}_x64-setup.exe"
+
+          manifest = {
+              "version": version,
+              "tag_name": tag,
+              "name": f"ScholarMind {tag}",
+              "notes": (
+                  f"ScholarMind Desktop {tag} 正式发布（支持 macOS Apple Silicon / macOS Intel / Windows x64）。\n\n"
+                  "完整更新日志与安装指引请查看 GitHub Releases 页面。"
+              ),
+              "pub_date": pub_date,
+              "release_page_url": release_page,
+              "assets": [
+                  {
+                      "name": mac_arm64,
+                      "browser_download_url": f"{base_dl}/{mac_arm64}",
+                  },
+                  {
+                      "name": mac_x64,
+                      "browser_download_url": f"{base_dl}/{mac_x64}",
+                  },
+                  {
+                      "name": win_x64,
+                      "browser_download_url": f"{base_dl}/{win_x64}",
+                  },
+              ],
+              "platforms": {
+                  "darwin-aarch64": {
+                      "url": f"{base_dl}/{mac_arm64}",
+                  },
+                  "darwin-x86_64": {
+                      "url": f"{base_dl}/{mac_x64}",
+                  },
+                  "windows-x86_64": {
+                      "url": f"{base_dl}/{win_x64}",
+                  },
+              },
+          }
+
+          with open("latest.json", "w", encoding="utf-8") as fp:
+              json.dump(manifest, fp, ensure_ascii=False, indent=2)
+              fp.write("\n")
+          PY
+
+          cat latest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ScholarMind ${{ needs.prepare.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release-assets/ScholarMind_${{ needs.prepare.outputs.version }}_aarch64.dmg
+            release-assets/ScholarMind_${{ needs.prepare.outputs.version }}_x64.dmg
+            release-assets/ScholarMind_${{ needs.prepare.outputs.version }}_x64-setup.exe
+            release-assets/SHA256SUMS.txt
+            release-assets/latest.json
