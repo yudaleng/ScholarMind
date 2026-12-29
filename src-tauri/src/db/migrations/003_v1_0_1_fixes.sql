@@ -94,4 +94,4 @@ WHERE status = 'paused'
   AND pause_reason IN ('user_cancelled_download', 'app_restarted_during_download');
 
 INSERT OR IGNORE INTO app_settings (key, value_json, updated_at)
-VALUES ('enable_screening_mode', 'false', CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+VALUES ('enable_screening_mode', 'false', 0);

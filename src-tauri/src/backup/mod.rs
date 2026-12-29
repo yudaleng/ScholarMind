@@ -1843,7 +1843,7 @@ mod tests {
                 default_timeout_secs: None,
                 default_download_limit: None,
                 disable_thinking_for_reasoning_models: None,
-                include_translation_in_analysis: None,
+                include_translation_in_analysis: Some(false),
                 enable_screening_mode: Some(true),
                 theme: None,
                 language: None,
@@ -1885,14 +1885,28 @@ mod tests {
         )
         .unwrap();
 
+        // P2-B: Explicitly backdate user preferences to simulate an older machine backup
+        // being restored onto a brand-new machine whose migrations just ran.
+        src.execute(
+            "UPDATE app_settings SET updated_at = 1700000000000 WHERE key IN ('enable_screening_mode', 'include_translation_in_analysis')",
+            [],
+        )
+        .unwrap();
+
         // Export initial snapshot (v1 of project) and import into dst
         let zip1 = dir.path().join("m12_v1.scholarmind.zip");
         export_full_backup(&src, &zip1).unwrap();
         let mut dst = fresh_conn();
         import_backup_archive(&mut dst, &zip1).unwrap();
-        assert!(repo::load_app_settings(&dst, false, false)
-            .unwrap()
-            .enable_screening_mode);
+        let restored_settings = repo::load_app_settings(&dst, false, false).unwrap();
+        assert!(
+            restored_settings.enable_screening_mode,
+            "P2-B: older backup enable_screening_mode=true must override default seed row"
+        );
+        assert!(
+            !restored_settings.include_translation_in_analysis,
+            "P2-B: older backup include_translation_in_analysis=false must override default seed row"
+        );
 
         // Now update metadata on src (executed_query, pubmed_hit_count, tokens, cost) with newer updated_at
         let newer_ts = now_ms() + 10_000;

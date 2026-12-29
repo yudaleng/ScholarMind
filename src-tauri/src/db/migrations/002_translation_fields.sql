@@ -12,4 +12,4 @@ ALTER TABLE analysis_results ADD COLUMN edited_abstract_zh TEXT;
 ALTER TABLE projects ADD COLUMN include_translation INTEGER NOT NULL DEFAULT 1;
 
 INSERT OR IGNORE INTO app_settings (key, value_json, updated_at)
-VALUES ('include_translation_in_analysis', 'true', CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+VALUES ('include_translation_in_analysis', 'true', 0);
