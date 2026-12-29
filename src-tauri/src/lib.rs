@@ -1,14 +1,17 @@
+pub mod backup;
 pub mod batch;
 pub mod commands;
 pub mod db;
 pub mod dedup;
 pub mod easyscholar;
 pub mod error;
+pub mod export;
 pub mod importers;
 pub mod llm;
 pub mod models;
 pub mod projects;
 pub mod pubmed;
+pub mod review;
 pub mod secrets;
 pub mod state;
 pub mod templates;
@@ -179,6 +182,17 @@ pub fn run() {
             commands::m3::get_batch_runtime_status,
             commands::m3::get_paper_analysis_detail,
             commands::m3::pause_all_and_exit,
+            // M4: Screening, CoW manual edits, multi-dim review, multi-format export, backup
+            commands::m4::update_paper_screening,
+            commands::m4::save_paper_analysis_edits,
+            commands::m4::reset_paper_analysis_edits,
+            commands::m4::list_review_papers,
+            commands::m4::export_project_papers,
+            commands::m4::open_local_file,
+            commands::m4::export_full_backup,
+            commands::m4::export_project_bundle,
+            commands::m4::inspect_backup_archive,
+            commands::m4::import_backup_archive,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ScholarMind Desktop");

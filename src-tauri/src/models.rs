@@ -771,3 +771,149 @@ pub struct AnalysisDetailDto {
     pub error_message: Option<String>,
     pub updated_at: i64,
 }
+
+// ── M4: Screening, CoW Edits, Multi-Dim Review, Export & Backup Models ────
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateScreeningInput {
+    pub project_id: String,
+    pub paper_ids: Vec<String>,
+    pub screening_status: String,
+    pub screening_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreeningUpdateResult {
+    pub updated_count: usize,
+    pub include_count: i64,
+    pub exclude_count: i64,
+    pub maybe_count: i64,
+    pub unreviewed_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricFilterCriterion {
+    pub key: String,
+    pub query: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPaperFilter {
+    pub keyword: Option<String>,
+    #[serde(default)]
+    pub source_types: Vec<String>,
+    #[serde(default)]
+    pub screening_statuses: Vec<String>,
+    #[serde(default)]
+    pub analysis_statuses: Vec<String>,
+    pub year_min: Option<i64>,
+    pub year_max: Option<i64>,
+    pub min_impact_factor: Option<f64>,
+    #[serde(default)]
+    pub metric_filters: Vec<MetricFilterCriterion>,
+    pub sort_by: Option<String>,
+    pub sort_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewPaperRowDto {
+    pub paper_id: String,
+    pub project_paper_id: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub journal_full: Option<String>,
+    pub journal_abbr: Option<String>,
+    pub publication_year: Option<i64>,
+    pub doi: Option<String>,
+    pub pmid: Option<String>,
+    pub has_abstract: bool,
+    pub source_type: String,
+    pub source_file: Option<String>,
+    pub screening_status: String,
+    pub screening_note: Option<String>,
+    pub reused_from_cache: bool,
+    pub active_analysis_id: Option<String>,
+    pub analysis_status: String,
+    pub is_edited: bool,
+    pub impact_factor: Option<f64>,
+    pub selected_metrics_values: HashMap<String, String>,
+    pub effective_fields: HashMap<String, String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProjectPapersRequest {
+    pub project_id: String,
+    pub format: String,
+    pub scope: String,
+    pub filter: Option<ProjectPaperFilter>,
+    #[serde(default)]
+    pub selected_paper_ids: Vec<String>,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResultDto {
+    pub output_path: String,
+    pub exported_count: usize,
+    pub continuation_rows: usize,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupEntityCounts {
+    pub papers: usize,
+    pub projects: usize,
+    pub project_papers: usize,
+    pub templates: usize,
+    pub analysis_results: usize,
+    pub journal_metrics_cache: usize,
+    pub providers: usize,
+    pub app_settings: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupArchivePreview {
+    pub archive_path: String,
+    pub format_version: u32,
+    pub app_version: String,
+    pub exported_at: String,
+    pub bundle_type: String,
+    pub contains_secrets: bool,
+    pub project_name: Option<String>,
+    pub checksum_verified: bool,
+    pub counts: BackupEntityCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupExportResult {
+    pub output_path: String,
+    pub bundle_type: String,
+    pub contains_secrets: bool,
+    pub counts: BackupEntityCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupImportResult {
+    pub bundle_type: String,
+    pub imported_papers: usize,
+    pub merged_papers: usize,
+    pub imported_projects: usize,
+    pub imported_templates: usize,
+    pub imported_analysis_results: usize,
+    pub imported_project_papers: usize,
+    pub imported_journal_metrics: usize,
+}

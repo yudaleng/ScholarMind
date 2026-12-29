@@ -3716,6 +3716,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "zeroize",
+ "zip 2.6.1",
 ]
 
 [[package]]

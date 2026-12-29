@@ -1,0 +1,1489 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    BackupArchivePreview, BackupEntityCounts, BackupExportResult, BackupImportResult,
+};
+use crate::projects;
+
+const BACKUP_FORMAT_VERSION: u32 = 1;
+
+const PUBLIC_SETTING_KEYS: &[&str] = &[
+    "query_generation_slot",
+    "batch_analysis_slot",
+    "pubmed_email",
+    "pubmed_tool",
+    "default_concurrency",
+    "default_timeout_secs",
+    "default_download_limit",
+    "disable_thinking_for_reasoning_models",
+    "theme",
+    "language",
+    "onboarding_completed",
+];
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupManifest {
+    format_version: u32,
+    app_version: String,
+    exported_at: String,
+    bundle_type: String,
+    contains_secrets: bool,
+    project_name: Option<String>,
+    counts: BackupEntityCounts,
+    checksums: HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PaperRow {
+    id: String,
+    canonical_pmid: Option<String>,
+    canonical_doi: Option<String>,
+    title_norm: String,
+    title: String,
+    authors_json: String,
+    journal_full: Option<String>,
+    journal_abbr: Option<String>,
+    publication_year: Option<i64>,
+    doi: Option<String>,
+    pmid: Option<String>,
+    keywords_json: String,
+    abstract_text: Option<String>,
+    extra_fields_json: String,
+    raw_records_json: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TemplateRow {
+    id: String,
+    slug: String,
+    name: String,
+    version: i64,
+    is_builtin: i64,
+    description: String,
+    output_language: String,
+    fields_json: String,
+    custom_instructions: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ProjectRow {
+    id: String,
+    name: String,
+    description: String,
+    source_mode: String,
+    query_question: Option<String>,
+    ai_generated_query: Option<String>,
+    executed_query: Option<String>,
+    pubmed_hit_count: Option<i64>,
+    download_limit: i64,
+    template_id: Option<String>,
+    template_version: Option<i64>,
+    selected_metrics_json: String,
+    status: String,
+    pause_reason: Option<String>,
+    total_prompt_tokens: i64,
+    total_completion_tokens: i64,
+    estimated_cost_usd: f64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ProjectPaperRow {
+    id: String,
+    project_id: String,
+    paper_id: String,
+    source_type: String,
+    source_file: Option<String>,
+    screening_status: String,
+    screening_note: Option<String>,
+    active_analysis_id: Option<String>,
+    reused_from_cache: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AnalysisRow {
+    id: String,
+    paper_id: String,
+    project_id: Option<String>,
+    template_id: String,
+    template_version: i64,
+    provider_id: Option<String>,
+    model_id: String,
+    status: String,
+    attempts: i64,
+    raw_response: Option<String>,
+    structured_json: Option<String>,
+    edited_json: Option<String>,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    estimated_cost_usd: f64,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    next_retry_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JournalMetricsRow {
+    journal_norm: String,
+    journal_raw: String,
+    issn: Option<String>,
+    official_rank_json: Option<String>,
+    custom_rank_json: Option<String>,
+    metrics_json: String,
+    fetched_at: i64,
+    expires_at: i64,
+    updated_at: i64,
+}
+
+/// Strictly public provider metadata — zero API keys!
+#[derive(Debug, Serialize, Deserialize)]
+struct PublicProviderRow {
+    id: String,
+    preset: String,
+    name: String,
+    base_url: String,
+    supports_models_api: i64,
+    enabled_models_json: String,
+    manual_models_json: String,
+    model_pricing_json: String,
+    is_enabled: i64,
+    sort_order: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PublicSettingRow {
+    key: String,
+    value_json: String,
+    updated_at: i64,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn serialize_jsonl<T: Serialize>(items: &[T]) -> AppResult<Vec<u8>> {
+    let mut out = Vec::new();
+    for item in items {
+        let line = serde_json::to_string(item)?;
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+fn parse_jsonl<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> AppResult<Vec<T>> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| AppError::Validation("备份包中包含非 UTF-8 数据文件".into()))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(serde_json::from_str::<T>(trimmed)?);
+    }
+    Ok(out)
+}
+
+pub fn export_full_backup(
+    conn: &Connection,
+    output_path: &Path,
+) -> AppResult<BackupExportResult> {
+    export_archive(conn, None, output_path)
+}
+
+pub fn export_project_bundle(
+    conn: &Connection,
+    project_id: &str,
+    output_path: &Path,
+) -> AppResult<BackupExportResult> {
+    export_archive(conn, Some(project_id), output_path)
+}
+
+fn export_archive(
+    conn: &Connection,
+    single_project_id: Option<&str>,
+    output_path: &Path,
+) -> AppResult<BackupExportResult> {
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let bundle_type = if single_project_id.is_some() {
+        "single_project".to_string()
+    } else {
+        "full_library".to_string()
+    };
+
+    let project_name = match single_project_id {
+        Some(pid) => Some(projects::get_project_summary(conn, pid)?.name),
+        None => None,
+    };
+
+    let projects_rows = query_projects(conn, single_project_id)?;
+    let project_papers_rows = query_project_papers(conn, single_project_id)?;
+    let paper_ids: HashSet<String> = project_papers_rows
+        .iter()
+        .map(|pp| pp.paper_id.clone())
+        .collect();
+    let active_analysis_ids: HashSet<String> = project_papers_rows
+        .iter()
+        .filter_map(|pp| pp.active_analysis_id.clone())
+        .collect();
+
+    let papers_rows = query_papers(conn, single_project_id.map(|_| &paper_ids))?;
+    let analysis_rows = query_analyses(conn, single_project_id, &active_analysis_ids)?;
+
+    let mut template_ids = HashSet::new();
+    for p in &projects_rows {
+        if let Some(tid) = &p.template_id {
+            template_ids.insert(tid.clone());
+        }
+    }
+    for a in &analysis_rows {
+        template_ids.insert(a.template_id.clone());
+    }
+    let templates_rows = query_templates(conn, single_project_id.map(|_| &template_ids))?;
+
+    let journal_norms: HashSet<String> = papers_rows
+        .iter()
+        .filter_map(|p| {
+            p.journal_full
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(p.journal_abbr.as_deref().filter(|s| !s.trim().is_empty()))
+                .map(crate::easyscholar::normalize_journal_name)
+        })
+        .collect();
+    let metrics_rows = query_journal_metrics(conn, single_project_id.map(|_| &journal_norms))?;
+
+    let (providers_rows, settings_rows) = if single_project_id.is_none() {
+        (query_public_providers(conn)?, query_public_settings(conn)?)
+    } else {
+        (vec![], vec![])
+    };
+
+    let counts = BackupEntityCounts {
+        papers: papers_rows.len(),
+        projects: projects_rows.len(),
+        project_papers: project_papers_rows.len(),
+        templates: templates_rows.len(),
+        analysis_results: analysis_rows.len(),
+        journal_metrics_cache: metrics_rows.len(),
+        providers: providers_rows.len(),
+        app_settings: settings_rows.len(),
+    };
+
+    let mut files_payload: Vec<(&str, Vec<u8>)> = vec![
+        ("templates.jsonl", serialize_jsonl(&templates_rows)?),
+        ("papers.jsonl", serialize_jsonl(&papers_rows)?),
+        ("projects.jsonl", serialize_jsonl(&projects_rows)?),
+        ("project_papers.jsonl", serialize_jsonl(&project_papers_rows)?),
+        ("analysis_results.jsonl", serialize_jsonl(&analysis_rows)?),
+        ("journal_metrics_cache.jsonl", serialize_jsonl(&metrics_rows)?),
+    ];
+
+    if single_project_id.is_none() {
+        files_payload.push(("providers_public.jsonl", serialize_jsonl(&providers_rows)?));
+        files_payload.push((
+            "app_settings_public.jsonl",
+            serialize_jsonl(&settings_rows)?,
+        ));
+    }
+
+    let mut checksums = HashMap::new();
+    for (name, bytes) in &files_payload {
+        checksums.insert((*name).to_string(), sha256_hex(bytes));
+    }
+
+    let manifest = BackupManifest {
+        format_version: BACKUP_FORMAT_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        exported_at: chrono::Utc::now().to_rfc3339(),
+        bundle_type: bundle_type.clone(),
+        contains_secrets: false,
+        project_name,
+        counts: counts.clone(),
+        checksums,
+    };
+
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+
+    let file = File::create(output_path)?;
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("manifest.json", options)
+        .map_err(|e| AppError::Io(format!("写入 manifest.json 失败：{e}")))?;
+    zip.write_all(&manifest_bytes)?;
+
+    for (name, bytes) in files_payload {
+        zip.start_file(name, options)
+            .map_err(|e| AppError::Io(format!("写入 {name} 失败：{e}")))?;
+        zip.write_all(&bytes)?;
+    }
+
+    zip.finish()
+        .map_err(|e| AppError::Io(format!("完成 ZIP 归档失败：{e}")))?;
+
+    Ok(BackupExportResult {
+        output_path: output_path.to_string_lossy().to_string(),
+        bundle_type,
+        contains_secrets: false,
+        counts,
+    })
+}
+
+fn read_and_verify_archive(
+    archive_path: &Path,
+) -> AppResult<(BackupManifest, HashMap<String, Vec<u8>>)> {
+    if !archive_path.exists() {
+        return Err(AppError::NotFound(format!(
+            "备份文件不存在：{}",
+            archive_path.display()
+        )));
+    }
+    let file = File::open(archive_path)?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| AppError::Validation(format!("无效的 .scholarmind.zip 压缩包：{e}")))?;
+
+    let manifest: BackupManifest = {
+        let mut mf = archive
+            .by_name("manifest.json")
+            .map_err(|_| AppError::Validation("备份包缺少 manifest.json".into()))?;
+        let mut buf = Vec::new();
+        mf.read_to_end(&mut buf)?;
+        serde_json::from_slice(&buf)
+            .map_err(|e| AppError::Validation(format!("manifest.json 格式无效：{e}")))?
+    };
+
+    if manifest.format_version != BACKUP_FORMAT_VERSION {
+        return Err(AppError::Validation(format!(
+            "不支持的备份格式版本：{}",
+            manifest.format_version
+        )));
+    }
+
+    let mut contents = HashMap::new();
+    for (file_name, expected_sha) in &manifest.checksums {
+        let mut entry = archive.by_name(file_name).map_err(|_| {
+            AppError::Validation(format!("备份包缺少声明的数据文件：{file_name}"))
+        })?;
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf)?;
+        let actual_sha = sha256_hex(&buf);
+        if &actual_sha != expected_sha {
+            return Err(AppError::Validation(format!(
+                "备份文件「{file_name}」SHA-256 校验失败，文件可能已损坏或被篡改"
+            )));
+        }
+        contents.insert(file_name.clone(), buf);
+    }
+
+    Ok((manifest, contents))
+}
+
+pub fn inspect_backup_archive(archive_path: &Path) -> AppResult<BackupArchivePreview> {
+    let (manifest, _) = read_and_verify_archive(archive_path)?;
+    Ok(BackupArchivePreview {
+        archive_path: archive_path.to_string_lossy().to_string(),
+        format_version: manifest.format_version,
+        app_version: manifest.app_version,
+        exported_at: manifest.exported_at,
+        bundle_type: manifest.bundle_type,
+        contains_secrets: manifest.contains_secrets,
+        project_name: manifest.project_name,
+        checksum_verified: true,
+        counts: manifest.counts,
+    })
+}
+
+/// Imports a verified `.scholarmind.zip` archive idempotently inside a SINGLE SQLite transaction.
+/// Handles both full restore into an empty DB and merging a shared single-project bundle into
+/// an existing library without conflicts or clobbering newer records.
+pub fn import_backup_archive(
+    conn: &mut Connection,
+    archive_path: &Path,
+) -> AppResult<BackupImportResult> {
+    let (manifest, contents) = read_and_verify_archive(archive_path)?;
+
+    let templates_rows: Vec<TemplateRow> = contents
+        .get("templates.jsonl")
+        .map(|b| parse_jsonl(b))
+        .transpose()?
+        .unwrap_or_default();
+    let papers_rows: Vec<PaperRow> = contents
+        .get("papers.jsonl")
+        .map(|b| parse_jsonl(b))
+        .transpose()?
+        .unwrap_or_default();
+    let projects_rows: Vec<ProjectRow> = contents
+        .get("projects.jsonl")
+        .map(|b| parse_jsonl(b))
+        .transpose()?
+        .unwrap_or_default();
+    let analysis_rows: Vec<AnalysisRow> = contents
+        .get("analysis_results.jsonl")
+        .map(|b| parse_jsonl(b))
+        .transpose()?
+        .unwrap_or_default();
+    let project_papers_rows: Vec<ProjectPaperRow> = contents
+        .get("project_papers.jsonl")
+        .map(|b| parse_jsonl(b))
+        .transpose()?
+        .unwrap_or_default();
+    let metrics_rows: Vec<JournalMetricsRow> = contents
+        .get("journal_metrics_cache.jsonl")
+        .map(|b| parse_jsonl(b))
+        .transpose()?
+        .unwrap_or_default();
+    let providers_rows: Vec<PublicProviderRow> = contents
+        .get("providers_public.jsonl")
+        .map(|b| parse_jsonl(b))
+        .transpose()?
+        .unwrap_or_default();
+    let settings_rows: Vec<PublicSettingRow> = contents
+        .get("app_settings_public.jsonl")
+        .map(|b| parse_jsonl(b))
+        .transpose()?
+        .unwrap_or_default();
+
+    let tx = conn.transaction()?;
+
+    // 1. Templates (map incoming id -> target id by id or (slug, version))
+    let mut tpl_id_map: HashMap<String, String> = HashMap::new();
+    let mut imported_templates = 0usize;
+    for t in templates_rows {
+        let existing_by_slug: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, updated_at FROM templates WHERE slug = ?1 AND version = ?2",
+                params![t.slug, t.version],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_id, existing_upd)) = existing_by_slug {
+            tpl_id_map.insert(t.id.clone(), existing_id.clone());
+            if t.is_builtin == 0 && t.updated_at > existing_upd {
+                tx.execute(
+                    r#"
+                    UPDATE templates
+                    SET name = ?2, description = ?3, output_language = ?4,
+                        fields_json = ?5, custom_instructions = ?6,
+                        updated_at = ?7, deleted_at = NULL
+                    WHERE id = ?1
+                    "#,
+                    params![
+                        existing_id,
+                        t.name,
+                        t.description,
+                        t.output_language,
+                        t.fields_json,
+                        t.custom_instructions,
+                        t.updated_at,
+                    ],
+                )?;
+            }
+        } else {
+            tx.execute(
+                r#"
+                INSERT INTO templates (
+                    id, slug, name, version, is_builtin, description,
+                    output_language, fields_json, custom_instructions,
+                    created_at, updated_at, deleted_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    description = excluded.description,
+                    output_language = excluded.output_language,
+                    fields_json = excluded.fields_json,
+                    custom_instructions = excluded.custom_instructions,
+                    updated_at = MAX(templates.updated_at, excluded.updated_at),
+                    deleted_at = NULL
+                "#,
+                params![
+                    t.id,
+                    t.slug,
+                    t.name,
+                    t.version,
+                    t.is_builtin,
+                    t.description,
+                    t.output_language,
+                    t.fields_json,
+                    t.custom_instructions,
+                    t.created_at,
+                    t.updated_at,
+                ],
+            )?;
+            tpl_id_map.insert(t.id.clone(), t.id);
+            imported_templates += 1;
+        }
+    }
+
+    // 2. Papers (match by id -> canonical_pmid -> canonical_doi -> title_norm)
+    let mut paper_id_map: HashMap<String, String> = HashMap::new();
+    let mut imported_papers = 0usize;
+    let mut merged_papers = 0usize;
+
+    for p in papers_rows {
+        let mut target_existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, updated_at FROM papers WHERE id = ?1 AND deleted_at IS NULL",
+                params![p.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if target_existing.is_none() {
+            if let Some(ref pmid) = p.canonical_pmid {
+                target_existing = tx
+                    .query_row(
+                        "SELECT id, updated_at FROM papers WHERE canonical_pmid = ?1 AND deleted_at IS NULL",
+                        params![pmid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+            }
+        }
+        if target_existing.is_none() {
+            if let Some(ref doi) = p.canonical_doi {
+                target_existing = tx
+                    .query_row(
+                        "SELECT id, updated_at FROM papers WHERE canonical_doi = ?1 AND deleted_at IS NULL",
+                        params![doi],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+            }
+        }
+        if target_existing.is_none() && !p.title_norm.is_empty() {
+            target_existing = tx
+                .query_row(
+                    "SELECT id, updated_at FROM papers WHERE title_norm = ?1 AND deleted_at IS NULL LIMIT 1",
+                    params![p.title_norm],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+        }
+
+        if let Some((existing_id, existing_upd)) = target_existing {
+            paper_id_map.insert(p.id.clone(), existing_id.clone());
+            merged_papers += 1;
+            if p.updated_at > existing_upd {
+                tx.execute(
+                    r#"
+                    UPDATE papers
+                    SET title = CASE WHEN LENGTH(?2) > LENGTH(title) THEN ?2 ELSE title END,
+                        authors_json = CASE WHEN authors_json = '[]' THEN ?3 ELSE authors_json END,
+                        journal_full = COALESCE(journal_full, ?4),
+                        journal_abbr = COALESCE(journal_abbr, ?5),
+                        publication_year = COALESCE(publication_year, ?6),
+                        keywords_json = CASE WHEN keywords_json = '[]' THEN ?7 ELSE keywords_json END,
+                        abstract_text = CASE WHEN abstract_text IS NULL OR LENGTH(?8) > LENGTH(abstract_text) THEN ?8 ELSE abstract_text END,
+                        updated_at = ?9
+                    WHERE id = ?1
+                    "#,
+                    params![
+                        existing_id,
+                        p.title,
+                        p.authors_json,
+                        p.journal_full,
+                        p.journal_abbr,
+                        p.publication_year,
+                        p.keywords_json,
+                        p.abstract_text,
+                        p.updated_at,
+                    ],
+                )?;
+            }
+        } else {
+            tx.execute(
+                r#"
+                INSERT INTO papers (
+                    id, canonical_pmid, canonical_doi, title_norm, title,
+                    authors_json, journal_full, journal_abbr, publication_year,
+                    doi, pmid, keywords_json, abstract_text,
+                    extra_fields_json, raw_records_json,
+                    created_at, updated_at, deleted_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, NULL)
+                "#,
+                params![
+                    p.id,
+                    p.canonical_pmid,
+                    p.canonical_doi,
+                    p.title_norm,
+                    p.title,
+                    p.authors_json,
+                    p.journal_full,
+                    p.journal_abbr,
+                    p.publication_year,
+                    p.doi,
+                    p.pmid,
+                    p.keywords_json,
+                    p.abstract_text,
+                    p.extra_fields_json,
+                    p.raw_records_json,
+                    p.created_at,
+                    p.updated_at,
+                ],
+            )?;
+            paper_id_map.insert(p.id.clone(), p.id);
+            imported_papers += 1;
+        }
+    }
+
+    // 3. Journal metrics cache
+    let mut imported_journal_metrics = 0usize;
+    for m in metrics_rows {
+        tx.execute(
+            r#"
+            INSERT INTO journal_metrics_cache (
+                journal_norm, journal_raw, issn,
+                official_rank_json, custom_rank_json, metrics_json,
+                fetched_at, expires_at, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(journal_norm) DO UPDATE SET
+                journal_raw = CASE WHEN excluded.fetched_at >= journal_metrics_cache.fetched_at THEN excluded.journal_raw ELSE journal_metrics_cache.journal_raw END,
+                issn = COALESCE(excluded.issn, journal_metrics_cache.issn),
+                official_rank_json = CASE WHEN excluded.fetched_at >= journal_metrics_cache.fetched_at THEN excluded.official_rank_json ELSE journal_metrics_cache.official_rank_json END,
+                custom_rank_json = CASE WHEN excluded.fetched_at >= journal_metrics_cache.fetched_at THEN excluded.custom_rank_json ELSE journal_metrics_cache.custom_rank_json END,
+                metrics_json = CASE WHEN excluded.fetched_at >= journal_metrics_cache.fetched_at THEN excluded.metrics_json ELSE journal_metrics_cache.metrics_json END,
+                fetched_at = MAX(journal_metrics_cache.fetched_at, excluded.fetched_at),
+                expires_at = MAX(journal_metrics_cache.expires_at, excluded.expires_at),
+                updated_at = MAX(journal_metrics_cache.updated_at, excluded.updated_at)
+            "#,
+            params![
+                m.journal_norm,
+                m.journal_raw,
+                m.issn,
+                m.official_rank_json,
+                m.custom_rank_json,
+                m.metrics_json,
+                m.fetched_at,
+                m.expires_at,
+                m.updated_at,
+            ],
+        )?;
+        imported_journal_metrics += 1;
+    }
+
+    // 4. Projects
+    let mut imported_projects = 0usize;
+    let mut valid_project_ids = HashSet::new();
+    for proj in projects_rows {
+        let mapped_tpl = proj
+            .template_id
+            .as_ref()
+            .and_then(|id| tpl_id_map.get(id).cloned().or_else(|| Some(id.clone())));
+        let safe_status = if proj.status == "running" || proj.status == "downloading" {
+            "paused".to_string()
+        } else {
+            proj.status
+        };
+        tx.execute(
+            r#"
+            INSERT INTO projects (
+                id, name, description, source_mode,
+                query_question, ai_generated_query, executed_query,
+                pubmed_hit_count, download_limit, template_id, template_version,
+                selected_metrics_json, status, pause_reason,
+                total_prompt_tokens, total_completion_tokens, estimated_cost_usd,
+                created_at, updated_at, deleted_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL)
+            ON CONFLICT(id) DO UPDATE SET
+                name = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.name ELSE projects.name END,
+                description = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.description ELSE projects.description END,
+                selected_metrics_json = CASE WHEN excluded.updated_at >= projects.updated_at THEN excluded.selected_metrics_json ELSE projects.selected_metrics_json END,
+                template_id = COALESCE(excluded.template_id, projects.template_id),
+                template_version = COALESCE(excluded.template_version, projects.template_version),
+                updated_at = MAX(projects.updated_at, excluded.updated_at),
+                deleted_at = NULL
+            "#,
+            params![
+                proj.id,
+                proj.name,
+                proj.description,
+                proj.source_mode,
+                proj.query_question,
+                proj.ai_generated_query,
+                proj.executed_query,
+                proj.pubmed_hit_count,
+                proj.download_limit,
+                mapped_tpl,
+                proj.template_version,
+                proj.selected_metrics_json,
+                safe_status,
+                proj.pause_reason,
+                proj.total_prompt_tokens,
+                proj.total_completion_tokens,
+                proj.estimated_cost_usd,
+                proj.created_at,
+                proj.updated_at,
+            ],
+        )?;
+        valid_project_ids.insert(proj.id);
+        imported_projects += 1;
+    }
+
+    // 5. Analysis results (remapping paper_id and template_id)
+    let mut imported_analysis_results = 0usize;
+    let mut valid_analysis_ids = HashSet::new();
+    for a in analysis_rows {
+        let Some(mapped_paper_id) = paper_id_map.get(&a.paper_id).cloned() else {
+            continue;
+        };
+        let mapped_tpl_id = tpl_id_map
+            .get(&a.template_id)
+            .cloned()
+            .unwrap_or(a.template_id);
+        let mapped_proj_id = a
+            .project_id
+            .filter(|pid| valid_project_ids.contains(pid));
+
+        tx.execute(
+            r#"
+            INSERT INTO analysis_results (
+                id, paper_id, project_id, template_id, template_version,
+                provider_id, model_id, status, attempts,
+                raw_response, structured_json, edited_json,
+                prompt_tokens, completion_tokens, estimated_cost_usd,
+                error_code, error_message, next_retry_at,
+                created_at, updated_at, deleted_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL)
+            ON CONFLICT(id) DO UPDATE SET
+                status = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.status ELSE analysis_results.status END,
+                structured_json = COALESCE(excluded.structured_json, analysis_results.structured_json),
+                edited_json = CASE WHEN excluded.updated_at >= analysis_results.updated_at THEN excluded.edited_json ELSE analysis_results.edited_json END,
+                updated_at = MAX(analysis_results.updated_at, excluded.updated_at),
+                deleted_at = NULL
+            "#,
+            params![
+                a.id,
+                mapped_paper_id,
+                mapped_proj_id,
+                mapped_tpl_id,
+                a.template_version,
+                a.provider_id,
+                a.model_id,
+                a.status,
+                a.attempts,
+                a.raw_response,
+                a.structured_json,
+                a.edited_json,
+                a.prompt_tokens,
+                a.completion_tokens,
+                a.estimated_cost_usd,
+                a.error_code,
+                a.error_message,
+                a.next_retry_at,
+                a.created_at,
+                a.updated_at,
+            ],
+        )?;
+        valid_analysis_ids.insert(a.id);
+        imported_analysis_results += 1;
+    }
+
+    // 6. Project-paper links (preserving screening_status, screening_note, active_analysis_id)
+    let mut imported_project_papers = 0usize;
+    for pp in project_papers_rows {
+        let Some(mapped_paper_id) = paper_id_map.get(&pp.paper_id).cloned() else {
+            continue;
+        };
+        if !valid_project_ids.contains(&pp.project_id) {
+            continue;
+        }
+        let mapped_aid = pp
+            .active_analysis_id
+            .filter(|aid| valid_analysis_ids.contains(aid));
+
+        tx.execute(
+            r#"
+            INSERT INTO project_papers (
+                id, project_id, paper_id, source_type, source_file,
+                screening_status, screening_note, active_analysis_id, reused_from_cache,
+                created_at, updated_at, deleted_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)
+            ON CONFLICT(project_id, paper_id) DO UPDATE SET
+                screening_status = CASE WHEN excluded.updated_at >= project_papers.updated_at THEN excluded.screening_status ELSE project_papers.screening_status END,
+                screening_note = CASE WHEN excluded.updated_at >= project_papers.updated_at THEN excluded.screening_note ELSE project_papers.screening_note END,
+                active_analysis_id = COALESCE(excluded.active_analysis_id, project_papers.active_analysis_id),
+                reused_from_cache = CASE WHEN excluded.updated_at >= project_papers.updated_at THEN excluded.reused_from_cache ELSE project_papers.reused_from_cache END,
+                updated_at = MAX(project_papers.updated_at, excluded.updated_at),
+                deleted_at = NULL
+            "#,
+            params![
+                pp.id,
+                pp.project_id,
+                mapped_paper_id,
+                pp.source_type,
+                pp.source_file,
+                pp.screening_status,
+                pp.screening_note,
+                mapped_aid,
+                pp.reused_from_cache,
+                pp.created_at,
+                pp.updated_at,
+            ],
+        )?;
+        imported_project_papers += 1;
+    }
+
+    // 7. Public providers & public settings (only for full_library backups)
+    if manifest.bundle_type == "full_library" {
+        for pr in providers_rows {
+            tx.execute(
+                r#"
+                INSERT INTO providers (
+                    id, preset, name, base_url, supports_models_api,
+                    enabled_models_json, manual_models_json, model_pricing_json,
+                    is_enabled, sort_order, created_at, updated_at, deleted_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = CASE WHEN excluded.updated_at >= providers.updated_at THEN excluded.name ELSE providers.name END,
+                    base_url = CASE WHEN excluded.updated_at >= providers.updated_at THEN excluded.base_url ELSE providers.base_url END,
+                    enabled_models_json = CASE WHEN excluded.updated_at >= providers.updated_at THEN excluded.enabled_models_json ELSE providers.enabled_models_json END,
+                    manual_models_json = CASE WHEN excluded.updated_at >= providers.updated_at THEN excluded.manual_models_json ELSE providers.manual_models_json END,
+                    updated_at = MAX(providers.updated_at, excluded.updated_at),
+                    deleted_at = NULL
+                "#,
+                params![
+                    pr.id,
+                    pr.preset,
+                    pr.name,
+                    pr.base_url,
+                    pr.supports_models_api,
+                    pr.enabled_models_json,
+                    pr.manual_models_json,
+                    pr.model_pricing_json,
+                    pr.is_enabled,
+                    pr.sort_order,
+                    pr.created_at,
+                    pr.updated_at,
+                ],
+            )?;
+        }
+
+        for s in settings_rows {
+            if !PUBLIC_SETTING_KEYS.contains(&s.key.as_str()) {
+                continue;
+            }
+            tx.execute(
+                r#"
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = CASE WHEN excluded.updated_at >= app_settings.updated_at THEN excluded.value_json ELSE app_settings.value_json END,
+                    updated_at = MAX(app_settings.updated_at, excluded.updated_at)
+                "#,
+                params![s.key, s.value_json, s.updated_at],
+            )?;
+        }
+    }
+
+    tx.commit()?;
+
+    Ok(BackupImportResult {
+        bundle_type: manifest.bundle_type,
+        imported_papers,
+        merged_papers,
+        imported_projects,
+        imported_templates,
+        imported_analysis_results,
+        imported_project_papers,
+        imported_journal_metrics,
+    })
+}
+
+// ── Query helpers ─────────────────────────────────────────────────────────
+
+fn query_projects(conn: &Connection, only_id: Option<&str>) -> AppResult<Vec<ProjectRow>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, name, description, source_mode, query_question, ai_generated_query,
+               executed_query, pubmed_hit_count, download_limit, template_id, template_version,
+               selected_metrics_json, status, pause_reason, total_prompt_tokens,
+               total_completion_tokens, estimated_cost_usd, created_at, updated_at
+        FROM projects
+        WHERE deleted_at IS NULL AND (?1 IS NULL OR id = ?1)
+        ORDER BY created_at ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![only_id], |r| {
+        Ok(ProjectRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            description: r.get(2)?,
+            source_mode: r.get(3)?,
+            query_question: r.get(4)?,
+            ai_generated_query: r.get(5)?,
+            executed_query: r.get(6)?,
+            pubmed_hit_count: r.get(7)?,
+            download_limit: r.get(8)?,
+            template_id: r.get(9)?,
+            template_version: r.get(10)?,
+            selected_metrics_json: r.get(11)?,
+            status: r.get(12)?,
+            pause_reason: r.get(13)?,
+            total_prompt_tokens: r.get(14)?,
+            total_completion_tokens: r.get(15)?,
+            estimated_cost_usd: r.get(16)?,
+            created_at: r.get(17)?,
+            updated_at: r.get(18)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn query_project_papers(
+    conn: &Connection,
+    only_project: Option<&str>,
+) -> AppResult<Vec<ProjectPaperRow>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, project_id, paper_id, source_type, source_file,
+               screening_status, screening_note, active_analysis_id, reused_from_cache,
+               created_at, updated_at
+        FROM project_papers
+        WHERE deleted_at IS NULL AND (?1 IS NULL OR project_id = ?1)
+        ORDER BY created_at ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![only_project], |r| {
+        Ok(ProjectPaperRow {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            paper_id: r.get(2)?,
+            source_type: r.get(3)?,
+            source_file: r.get(4)?,
+            screening_status: r.get(5)?,
+            screening_note: r.get(6)?,
+            active_analysis_id: r.get(7)?,
+            reused_from_cache: r.get(8)?,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn query_papers(
+    conn: &Connection,
+    only_ids: Option<&HashSet<String>>,
+) -> AppResult<Vec<PaperRow>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, canonical_pmid, canonical_doi, title_norm, title,
+               authors_json, journal_full, journal_abbr, publication_year,
+               doi, pmid, keywords_json, abstract_text,
+               extra_fields_json, raw_records_json, created_at, updated_at
+        FROM papers
+        WHERE deleted_at IS NULL
+        ORDER BY created_at ASC
+        "#,
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PaperRow {
+            id: r.get(0)?,
+            canonical_pmid: r.get(1)?,
+            canonical_doi: r.get(2)?,
+            title_norm: r.get(3)?,
+            title: r.get(4)?,
+            authors_json: r.get(5)?,
+            journal_full: r.get(6)?,
+            journal_abbr: r.get(7)?,
+            publication_year: r.get(8)?,
+            doi: r.get(9)?,
+            pmid: r.get(10)?,
+            keywords_json: r.get(11)?,
+            abstract_text: r.get(12)?,
+            extra_fields_json: r.get(13)?,
+            raw_records_json: r.get(14)?,
+            created_at: r.get(15)?,
+            updated_at: r.get(16)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let item = row?;
+        if let Some(filter_set) = only_ids {
+            if !filter_set.contains(&item.id) {
+                continue;
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn query_analyses(
+    conn: &Connection,
+    only_project: Option<&str>,
+    active_ids: &HashSet<String>,
+) -> AppResult<Vec<AnalysisRow>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, paper_id, project_id, template_id, template_version,
+               provider_id, model_id, status, attempts,
+               raw_response, structured_json, edited_json,
+               prompt_tokens, completion_tokens, estimated_cost_usd,
+               error_code, error_message, next_retry_at, created_at, updated_at
+        FROM analysis_results
+        WHERE deleted_at IS NULL
+        ORDER BY created_at ASC
+        "#,
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(AnalysisRow {
+            id: r.get(0)?,
+            paper_id: r.get(1)?,
+            project_id: r.get(2)?,
+            template_id: r.get(3)?,
+            template_version: r.get(4)?,
+            provider_id: r.get(5)?,
+            model_id: r.get(6)?,
+            status: r.get(7)?,
+            attempts: r.get(8)?,
+            raw_response: r.get(9)?,
+            structured_json: r.get(10)?,
+            edited_json: r.get(11)?,
+            prompt_tokens: r.get(12)?,
+            completion_tokens: r.get(13)?,
+            estimated_cost_usd: r.get(14)?,
+            error_code: r.get(15)?,
+            error_message: r.get(16)?,
+            next_retry_at: r.get(17)?,
+            created_at: r.get(18)?,
+            updated_at: r.get(19)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let item = row?;
+        if let Some(pid) = only_project {
+            if item.project_id.as_deref() != Some(pid) && !active_ids.contains(&item.id) {
+                continue;
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn query_templates(
+    conn: &Connection,
+    only_ids: Option<&HashSet<String>>,
+) -> AppResult<Vec<TemplateRow>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, slug, name, version, is_builtin, description,
+               output_language, fields_json, custom_instructions, created_at, updated_at
+        FROM templates
+        WHERE deleted_at IS NULL
+        ORDER BY created_at ASC
+        "#,
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(TemplateRow {
+            id: r.get(0)?,
+            slug: r.get(1)?,
+            name: r.get(2)?,
+            version: r.get(3)?,
+            is_builtin: r.get(4)?,
+            description: r.get(5)?,
+            output_language: r.get(6)?,
+            fields_json: r.get(7)?,
+            custom_instructions: r.get(8)?,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let item = row?;
+        if let Some(set) = only_ids {
+            if !set.contains(&item.id) {
+                continue;
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn query_journal_metrics(
+    conn: &Connection,
+    only_norms: Option<&HashSet<String>>,
+) -> AppResult<Vec<JournalMetricsRow>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT journal_norm, journal_raw, issn,
+               official_rank_json, custom_rank_json, metrics_json,
+               fetched_at, expires_at, updated_at
+        FROM journal_metrics_cache
+        ORDER BY journal_norm ASC
+        "#,
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(JournalMetricsRow {
+            journal_norm: r.get(0)?,
+            journal_raw: r.get(1)?,
+            issn: r.get(2)?,
+            official_rank_json: r.get(3)?,
+            custom_rank_json: r.get(4)?,
+            metrics_json: r.get(5)?,
+            fetched_at: r.get(6)?,
+            expires_at: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let item = row?;
+        if let Some(set) = only_norms {
+            if !set.contains(&item.journal_norm) {
+                continue;
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn query_public_providers(conn: &Connection) -> AppResult<Vec<PublicProviderRow>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, preset, name, base_url, supports_models_api,
+               enabled_models_json, manual_models_json, model_pricing_json,
+               is_enabled, sort_order, created_at, updated_at
+        FROM providers
+        WHERE deleted_at IS NULL
+        ORDER BY sort_order ASC, created_at ASC
+        "#,
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PublicProviderRow {
+            id: r.get(0)?,
+            preset: r.get(1)?,
+            name: r.get(2)?,
+            base_url: r.get(3)?,
+            supports_models_api: r.get(4)?,
+            enabled_models_json: r.get(5)?,
+            manual_models_json: r.get(6)?,
+            model_pricing_json: r.get(7)?,
+            is_enabled: r.get(8)?,
+            sort_order: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn query_public_settings(conn: &Connection) -> AppResult<Vec<PublicSettingRow>> {
+    let mut stmt = conn.prepare("SELECT key, value_json, updated_at FROM app_settings ORDER BY key ASC")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PublicSettingRow {
+            key: r.get(0)?,
+            value_json: r.get(1)?,
+            updated_at: r.get(2)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let item = row?;
+        if PUBLIC_SETTING_KEYS.contains(&item.key.as_str()) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{migrations, new_id, now_ms, repo, seeds};
+    use crate::dedup::ingest_papers_batch;
+    use crate::easyscholar::{
+        get_project_journal_metrics_map, parse_easyscholar_response, save_cached_journal_metrics,
+    };
+    use crate::models::{CreateProjectInput, PaperCandidate, ProjectPaperFilter};
+    use crate::review::{list_review_papers, save_paper_analysis_edits, update_paper_screening};
+    use crate::secrets::{
+        provider_secret_name, SecretManager, EASYSCHOLAR_SECRET_KEY, PUBMED_API_KEY_SECRET,
+    };
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    fn fresh_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrations::run_migrations(&mut conn).unwrap();
+        seeds::seed_builtin_templates(&mut conn).unwrap();
+        conn
+    }
+
+    #[tokio::test]
+    async fn backup_archive_contains_zero_secrets_and_restores_100_percent_into_clean_db() {
+        let dir = tempdir().unwrap();
+        let mut src_conn = fresh_conn();
+
+        // Store real secrets in SecretManager so we can assert none ever leak into the ZIP!
+        let secrets = SecretManager::new_vault_only_for_test(dir.path().to_path_buf()).unwrap();
+        let prov = repo::upsert_provider(
+            &mut src_conn,
+            repo::UpsertProviderParams {
+                id: None,
+                preset: "siliconflow".into(),
+                name: "硅基流动".into(),
+                base_url: "https://api.siliconflow.cn/v1".into(),
+                supports_models_api: true,
+                enabled_models: vec!["Qwen/Qwen2.5-7B-Instruct".into()],
+                manual_models: vec![],
+                model_pricing: Default::default(),
+                is_enabled: true,
+                sort_order: None,
+            },
+        )
+        .unwrap();
+
+        let provider_key = "sk-TOPSECRET-PROVIDER-KEY-987654";
+        let ncbi_key = "ncbi-TOPSECRET-KEY-555444";
+        let es_key = "es-TOPSECRET-KEY-111222";
+        secrets
+            .set_secret(provider_secret_name(&prov.id), provider_key.into())
+            .await
+            .unwrap();
+        secrets
+            .set_secret(PUBMED_API_KEY_SECRET.into(), ncbi_key.into())
+            .await
+            .unwrap();
+        secrets
+            .set_secret(EASYSCHOLAR_SECRET_KEY.into(), es_key.into())
+            .await
+            .unwrap();
+
+        // Populate rich project, paper, metrics, screening, AI analysis + manual edit
+        let proj = projects::create_project(
+            &mut src_conn,
+            CreateProjectInput {
+                name: "临床研究主库".into(),
+                description: "完整迁移测试".into(),
+                source_mode: Some("local_import".into()),
+                template_id: None,
+                download_limit: Some(30),
+                selected_metrics: vec!["sciif".into(), "xdu".into()],
+            },
+        )
+        .unwrap();
+
+        ingest_papers_batch(
+            &mut src_conn,
+            &proj.id,
+            vec![PaperCandidate {
+                pmid: Some("40001".into()),
+                doi: Some("10.1000/backup-1".into()),
+                title: "Backup Roundtrip Paper".into(),
+                authors: vec!["Lin, Mei".into()],
+                journal_full: Some("Nature".into()),
+                journal_abbr: Some("Nature".into()),
+                publication_year: Some(2025),
+                keywords: vec!["Backup".into()],
+                abstract_text: Some("Complete abstract for restore.".into()),
+                extra_fields: Default::default(),
+                raw_record: None,
+                source_type: "wos".into(),
+                source_file: Some("wos.xlsx".into()),
+            }],
+        )
+        .unwrap();
+
+        let m = parse_easyscholar_response(
+            "Nature",
+            &json!({"code":200,"data":{"officialRank":{"all":{"sciif":"50.5","xdu":"西电A类"}}}}),
+        )
+        .unwrap();
+        save_cached_journal_metrics(&src_conn, &m).unwrap();
+
+        let papers = projects::list_project_papers(&src_conn, &proj.id, Default::default()).unwrap();
+        let paper_id = papers[0].paper_id.clone();
+
+        update_paper_screening(
+            &mut src_conn,
+            &proj.id,
+            std::slice::from_ref(&paper_id),
+            "include",
+            Some("迁移后必须保留此备注".into()),
+        )
+        .unwrap();
+
+        let aid = new_id();
+        let now = now_ms();
+        src_conn
+            .execute(
+                "INSERT INTO analysis_results (id, paper_id, project_id, template_id, template_version, model_id, status, attempts, raw_response, structured_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Qwen/Qwen2.5-7B-Instruct', 'succeeded', 1, 'raw-out', '{\"core_conclusion\":\"AI\"}', ?6, ?6)",
+                params![
+                    aid,
+                    paper_id,
+                    proj.id,
+                    proj.template_id.as_deref().unwrap(),
+                    proj.template_version.unwrap(),
+                    now
+                ],
+            )
+            .unwrap();
+        src_conn
+            .execute(
+                "UPDATE project_papers SET active_analysis_id = ?2 WHERE project_id = ?1 AND paper_id = ?3",
+                params![proj.id, aid, paper_id],
+            )
+            .unwrap();
+        save_paper_analysis_edits(
+            &mut src_conn,
+            &proj.id,
+            &paper_id,
+            json!({"core_conclusion": "人工精修结论"}),
+        )
+        .unwrap();
+
+        // Export full backup & single project bundle
+        let full_zip = dir.path().join("full.scholarmind.zip");
+        let single_zip = dir.path().join("project.scholarmind.zip");
+        let exp_full = export_full_backup(&src_conn, &full_zip).unwrap();
+        let exp_single = export_project_bundle(&src_conn, &proj.id, &single_zip).unwrap();
+        assert!(!exp_full.contains_secrets);
+        assert!(!exp_single.contains_secrets);
+
+        // STRICT SECURITY ASSERTION: verify every single file in BOTH ZIPs contains ZERO secrets!
+        for zip_path in [&full_zip, &single_zip] {
+            let mut archive = ZipArchive::new(File::open(zip_path).unwrap()).unwrap();
+            for i in 0..archive.len() {
+                let mut f = archive.by_index(i).unwrap();
+                let mut content = String::new();
+                f.read_to_string(&mut content).unwrap();
+                assert!(!content.contains(provider_key), "provider key leaked into backup!");
+                assert!(!content.contains(ncbi_key), "NCBI key leaked into backup!");
+                assert!(!content.contains(es_key), "EasyScholar key leaked into backup!");
+            }
+        }
+
+        // Inspect archive & verify SHA-256 passes
+        let preview = inspect_backup_archive(&full_zip).unwrap();
+        assert!(preview.checksum_verified);
+        assert_eq!(preview.counts.papers, 1);
+        assert_eq!(preview.counts.projects, 1);
+
+        // Restore into a BRAND-NEW empty DB -> 100% lossless restoration!
+        let mut clean_conn = fresh_conn();
+        let imp = import_backup_archive(&mut clean_conn, &full_zip).unwrap();
+        assert_eq!(imp.imported_papers, 1);
+        assert_eq!(imp.imported_projects, 1);
+        assert_eq!(imp.imported_analysis_results, 1);
+        assert_eq!(imp.imported_journal_metrics, 1);
+
+        let restored_projects = projects::list_projects(&clean_conn).unwrap();
+        assert_eq!(restored_projects.len(), 1);
+        assert_eq!(restored_projects[0].name, "临床研究主库");
+        assert_eq!(restored_projects[0].include_count, 1);
+
+        let restored_rows =
+            list_review_papers(&clean_conn, &proj.id, &ProjectPaperFilter::default()).unwrap();
+        assert_eq!(restored_rows.len(), 1);
+        assert_eq!(restored_rows[0].screening_status, "include");
+        assert_eq!(
+            restored_rows[0].screening_note.as_deref(),
+            Some("迁移后必须保留此备注")
+        );
+        assert!(restored_rows[0].is_edited);
+        assert_eq!(
+            restored_rows[0]
+                .effective_fields
+                .get("core_conclusion")
+                .map(String::as_str),
+            Some("人工精修结论")
+        );
+
+        let restored_metrics = get_project_journal_metrics_map(&clean_conn, &proj.id).unwrap();
+        assert_eq!(
+            restored_metrics
+                .values()
+                .next()
+                .unwrap()
+                .metrics
+                .get("xdu")
+                .map(String::as_str),
+            Some("西电A类")
+        );
+
+        // Idempotent merge test: re-importing single_zip into already-populated DB causes 0 errors & 0 duplicates
+        let merge_res = import_backup_archive(&mut clean_conn, &single_zip).unwrap();
+        assert_eq!(merge_res.imported_papers, 0);
+        assert_eq!(merge_res.merged_papers, 1);
+        assert_eq!(projects::list_projects(&clean_conn).unwrap().len(), 1);
+
+        // Tamper detection test: corrupt a file in zip -> SHA-256 check MUST reject!
+        let tampered_zip = dir.path().join("tampered.scholarmind.zip");
+        {
+            let mut src_zip = ZipArchive::new(File::open(&single_zip).unwrap()).unwrap();
+            let mut dst_zip = ZipWriter::new(File::create(&tampered_zip).unwrap());
+            let opts = SimpleFileOptions::default();
+            for i in 0..src_zip.len() {
+                let mut f = src_zip.by_index(i).unwrap();
+                let mut data = Vec::new();
+                f.read_to_end(&mut data).unwrap();
+                dst_zip.start_file(f.name(), opts).unwrap();
+                if f.name() == "papers.jsonl" {
+                    data.extend_from_slice(b" "); // tamper 1 byte!
+                }
+                dst_zip.write_all(&data).unwrap();
+            }
+            dst_zip.finish().unwrap();
+        }
+        assert!(inspect_backup_archive(&tampered_zip).is_err());
+        assert!(import_backup_archive(&mut clean_conn, &tampered_zip).is_err());
+    }
+}
